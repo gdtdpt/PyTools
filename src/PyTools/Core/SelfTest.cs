@@ -1856,6 +1856,230 @@ namespace PyTools.Core
                 finally { try { File.Delete(path); } catch { } }
             }));
 
+            // ---- 工作流（2026-11-25）：存储往返 / 参数档案 / 模板构建 / 匹配条目 / 引擎校验失败路径 ----
+
+            results.Add(Test("工作流：存储往返（ArrayList 解析 / 延时 / 未知类型跳过 / 畸形容忍）", () =>
+            {
+                var path = Path.Combine(Path.GetTempPath(), "pytools-selftest-wf-" + Guid.NewGuid().ToString("N") + ".json");
+                try
+                {
+                    if (WorkflowStore.Load(path).Count != 0) return "文件不存在应得空清单";
+                    var workflows = new List<WorkflowDef>
+                    {
+                        new WorkflowDef
+                        {
+                            Name = "前端开发环境",
+                            Steps = new List<WorkflowStep>
+                            {
+                                new WorkflowStep { Type = WorkflowStepType.App, Exe = "C:\\Program Files\\Git\\git-bash.exe", ArgsTemplate = "--cd={path}", OpenPath = "C:\\proj", DelaySeconds = 2 },
+                                new WorkflowStep { Type = WorkflowStepType.Cmd, Dir = "C:\\proj", Command = "npm run dev", DelaySeconds = 30 },
+                                new WorkflowStep { Type = WorkflowStepType.Path, Target = "https://example.com" },
+                                new WorkflowStep { Type = "unknown", Exe = "x" }, // 未知类型应跳过
+                            }
+                        }
+                    };
+                    WorkflowStore.Save(path, workflows);
+                    var reloaded = WorkflowStore.Load(path);
+                    if (reloaded.Count != 1) return "工作流数不符: " + reloaded.Count;
+                    var def = reloaded[0];
+                    if (def.Name != "前端开发环境") return "名称不符: " + def.Name;
+                    if (def.Steps.Count != 3) return "未知类型应被跳过，实际 " + def.Steps.Count + " 步";
+                    if (def.Steps[0].ArgsTemplate != "--cd={path}" || def.Steps[0].DelaySeconds != 2) return "app 步骤字段不符";
+                    if (def.Steps[1].Command != "npm run dev" || def.Steps[1].DelaySeconds != 30) return "cmd 步骤字段不符";
+                    if (def.Steps[2].Target != "https://example.com" || def.Steps[2].DelaySeconds != 0) return "path 步骤字段不符";
+
+                    File.WriteAllText(path, "{不是 JSON");   // 畸形容忍
+                    if (WorkflowStore.Load(path).Count != 0) return "畸形 JSON 应得空清单";
+                    return null;
+                }
+                finally { try { File.Delete(path); } catch { } }
+            }));
+
+            results.Add(Test("工作流：有效判定（无步骤 / 全空步骤 / 有命令即有效）", () =>
+            {
+                if (new WorkflowDef { Name = "X" }.IsValid()) return "无步骤应无效";
+                if (new WorkflowDef { Name = "X", Steps = new List<WorkflowStep> { new WorkflowStep() } }.IsValid())
+                    return "全空步骤应无效";
+                if (new WorkflowDef { Name = "X", Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.App } } }.IsValid())
+                    return "未设 exe 的 app 步骤应无效";
+                if (!new WorkflowDef { Name = "X", Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "dir" } } }.IsValid())
+                    return "有命令的 cmd 步骤应有效";
+                if (new WorkflowDef { Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Path, Target = "C:\\" } } }.IsValid())
+                    return "名称为空应无效";
+                return null;
+            }));
+
+            results.Add(Test("工作流：参数档案预填（code/git-bash/chrome 命中 / 未知默认 / lnk 参数叠加）", () =>
+            {
+                if (WorkflowArgs.PresetTemplate("C:\\x\\CODE.EXE", null) != "{path}") return "code.exe 应命中 {path}（不分大小写）";
+                if (WorkflowArgs.PresetTemplate("C:\\Git\\git-bash.exe", null) != "--cd={path}") return "git-bash.exe 应命中 --cd={path}";
+                if (WorkflowArgs.PresetTemplate("C:\\Chrome\\chrome.exe", null) != "{path}") return "chrome.exe 应命中 {path}";
+                if (WorkflowArgs.PresetTemplate("C:\\未知\\app.exe", null) != "{path}") return "未知应用应默认 {path}";
+                if (WorkflowArgs.PresetTemplate("C:\\x\\app.exe", "/a /b") != "/a /b {path}") return "lnk 参数应叠加 {path}";
+                if (WorkflowArgs.PresetTemplate("C:\\x\\app.exe", "--f={path}") != "--f={path}") return "lnk 参数已含 {path} 不应重复叠加";
+                if (!WorkflowArgs.IsKnownPreset("c:\\a\\git-bash.exe")) return "IsKnownPreset 应命中";
+                if (WorkflowArgs.IsKnownPreset("c:\\a\\other.exe")) return "未知应用不应命中档案";
+                if (WorkflowArgs.PresetNote("C:\\Git\\git-bash.exe").IndexOf("Git Bash", StringComparison.Ordinal) < 0)
+                    return "档案说明应含 Git Bash 语义";
+                return null;
+            }));
+
+            results.Add(Test("工作流：参数模板构建（替换 / 空格引号 / 多占位 / 无占位 / 空路径）", () =>
+            {
+                if (WorkflowArgs.BuildArgs("{path}", "C:\\proj") != "C:\\proj") return "简单替换失败";
+                if (WorkflowArgs.BuildArgs("--cd={path}", "C:\\my proj") != "--cd=\"C:\\my proj\"") return "含空格路径应加引号";
+                if (WorkflowArgs.BuildArgs("--cd={path}", "C:\\proj") != "--cd=C:\\proj") return "无空格路径不应加引号";
+                if (WorkflowArgs.BuildArgs("{path} --x={path}", "a") != "a --x=a") return "多占位应全部替换";
+                if (WorkflowArgs.BuildArgs("--new-window", "C:\\x") != "--new-window") return "无占位模板应原样返回";
+                if (WorkflowArgs.BuildArgs("{path}", "") != "") return "空路径应得空参数";
+                if (WorkflowArgs.BuildArgs(null, "x") != "") return "null 模板应得空参数";
+                return null;
+            }));
+
+            results.Add(Test("工作流：WorkingDirectory 推断（文件夹=本身 / 文件=父目录 / 网址=空）", () =>
+            {
+                var temp = Path.Combine(Path.GetTempPath(), "pytools-selftest-wfdir-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(temp);
+                    if (WorkflowArgs.WorkingDirFor(temp) != temp) return "文件夹应取本身";
+                    var file = Path.Combine(temp, "a.txt");
+                    File.WriteAllText(file, "x");
+                    if (WorkflowArgs.WorkingDirFor(file) != temp) return "文件应取父目录";
+                    if (WorkflowArgs.WorkingDirFor("https://example.com") != "") return "网址应为空串";
+                    if (WorkflowArgs.WorkingDirFor("C:\\不存在\\" + Guid.NewGuid().ToString("N")) != "") return "不存在路径应为空串";
+                    if (WorkflowArgs.WorkingDirFor("") != "") return "空路径应为空串";
+                    return null;
+                }
+                finally { try { Directory.Delete(temp, true); } catch { } }
+            }));
+
+            results.Add(Test("工作流：搜索匹配与条目（前缀优先 / 包含 / 拼音首字母 / 无效不出条目）", () =>
+            {
+                var defs = new List<WorkflowDef>
+                {
+                    new WorkflowDef { Name = "前端开发环境", Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "dir" } } },
+                    new WorkflowDef { Name = "测试前端流程", Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "dir" } } },
+                    new WorkflowDef { Name = "日报环境", Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Path, Target = "C:\\" } } },
+                    new WorkflowDef { Name = "空壳", Steps = new List<WorkflowStep>() },
+                };
+                var hits = WorkflowCatalog.Match(defs, "前端");
+                if (hits.Count != 2 || hits[0].Name != "前端开发环境") return "前缀命中应排前: " + string.Join(",", hits.ConvertAll(h => h.Name));
+                hits = WorkflowCatalog.Match(defs, "rb"); // 拼音首字母（日报→rb，Pinyin.Ready 时）
+                if (Pinyin.Ready && (hits.Count == 0 || hits[0].Name != "日报环境")) return "首字母 rb 应命中日报环境";
+                if (WorkflowCatalog.Match(defs, "   ").Count != 0) return "空查询不应命中";
+                if (WorkflowCatalog.Match(defs, "空壳").Count != 0) return "无效工作流不应参与匹配";
+
+                var entries = WorkflowCatalog.BuildEntries(defs, "前端");
+                if (entries.Count != 2) return "条目数不符: " + entries.Count;
+                if (!entries[0].IsCommand || entries[0].CommandId != "workflow-run") return "条目 CommandId 不符";
+                if (entries[0].CommandArg != "前端开发环境") return "条目应携带工作流名";
+                if (entries[0].IconKey != "Icon.Workflow") return "条目图标键不符";
+                if (entries[0].TargetPath != "CMD 1 · 共 1 步") return "副标题摘要不符: " + entries[0].TargetPath;
+
+                var mix = new WorkflowDef
+                {
+                    Name = "混合",
+                    Steps = new List<WorkflowStep>
+                    {
+                        new WorkflowStep { Type = WorkflowStepType.App, Exe = "code.exe" },
+                        new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "npm run dev" },
+                        new WorkflowStep { Type = WorkflowStepType.App, Exe = "git-bash.exe" },
+                        new WorkflowStep { Type = WorkflowStepType.Path, Target = "C:\\" },
+                    }
+                };
+                var mixSummary = WorkflowCatalog.Summarize(mix);
+                if (mixSummary != "应用 2 · CMD 1 · 文件夹/网址 1 · 共 4 步") return "混合摘要不符: " + mixSummary;
+                if (WorkflowCatalog.Summarize(defs[3]) != "空流程") return "空流程摘要不符";
+                return null;
+            }));
+
+            results.Add(Test("工作流：引擎失败路径与登记（校验失败即中止 / 重试语义 / 同名登记）", () =>
+            {
+                // 只走校验失败路径，绝不真实启动进程
+                var missing = Path.Combine(Path.GetTempPath(), "pytools-selftest-noexe-" + Guid.NewGuid().ToString("N") + ".exe");
+                var def = new WorkflowDef
+                {
+                    Name = "自测工作流",
+                    Steps = new List<WorkflowStep>
+                    {
+                        new WorkflowStep { Type = WorkflowStepType.App, Exe = missing },
+                        new WorkflowStep { Type = WorkflowStepType.Cmd, Dir = "C:\\", Command = "" }, // 空命令：单步点火走校验失败，不真启动
+                    }
+                };
+                var engine = new WorkflowEngine(def, Path.GetTempPath());
+                var events = 0;
+                engine.Changed += delegate { events++; };
+                WorkflowRunner.Register("自测工作流", engine);
+                WorkflowEngine hit;
+                if (!WorkflowRunner.TryGetActive("自测工作流", out hit) || hit != engine) return "登记应可取回";
+
+                engine.Start();
+                if (engine.Phase != WorkflowEngine.RunPhase.Failed) return "rooted 不存在 exe 应校验失败，实际 " + engine.Phase;
+                if (engine.FailedIndex != 0) return "失败步骤应为 #0";
+                if (engine.Status[0] != WorkflowEngine.StepStatus.Failed) return "步骤 0 状态应为 Failed";
+                if (engine.Status[1] != WorkflowEngine.StepStatus.Pending) return "步骤 1 应保持 Pending";
+                if (events == 0) return "引擎应触发 Changed 事件";
+                if (engine.LastError.IndexOf("找不到应用", StringComparison.Ordinal) < 0) return "失败原因不符: " + engine.LastError;
+
+                engine.RetryStep(1); // 非 Failed 节点重试应无操作（且绝不真实启动）
+                if (engine.Status[1] != WorkflowEngine.StepStatus.Pending) return "重试非失败节点不应生效";
+
+                engine.StepSingle(1); // Failed 相位允许单步点火未执行节点 → 空命令走校验失败
+                if (engine.Status[1] != WorkflowEngine.StepStatus.Failed) return "单步点火空命令应标记失败";
+                if (engine.FailedIndex != 1) return "单步失败后 FailedIndex 应为 #1";
+                if (engine.LastError != "命令为空") return "失败原因不符: " + engine.LastError;
+
+                engine.RetryStep(0); // 重试步骤 0（rooted 不存在 exe）→ 仍失败且不启动
+                if (engine.Phase != WorkflowEngine.RunPhase.Failed || engine.FailedIndex != 0)
+                    return "重试失败节点应回到该节点的失败态";
+
+                engine.Abort();
+                if (engine.Phase != WorkflowEngine.RunPhase.Aborted) return "Abort 后应为 Aborted";
+                if (engine.IsBusy) return "Aborted 不应算 Busy";
+                WorkflowRunner.Remove("自测工作流", engine);
+                WorkflowEngine gone;
+                if (WorkflowRunner.TryGetActive("自测工作流", out gone)) return "Remove 后不应再取回";
+                return null;
+            }));
+
+            results.Add(Test("工作流：引擎空命令失败 + Abort + 登记移除", () =>
+            {
+                var def = new WorkflowDef
+                {
+                    Name = "自测工作流2",
+                    Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Cmd, Dir = "C:\\", Command = "" } }
+                };
+                var engine = new WorkflowEngine(def, Path.GetTempPath());
+                WorkflowRunner.Register("自测工作流2", engine);
+                engine.Start();
+                if (engine.Phase != WorkflowEngine.RunPhase.Failed) return "空命令应校验失败，实际 " + engine.Phase;
+                if (engine.LastError != "命令为空") return "失败原因不符: " + engine.LastError;
+                engine.Abort();
+                if (engine.Phase != WorkflowEngine.RunPhase.Aborted) return "Abort 后应为 Aborted";
+                if (engine.IsBusy) return "Aborted 不应算 Busy";
+                WorkflowRunner.Remove("自测工作流2", engine);
+                WorkflowEngine gone;
+                if (WorkflowRunner.TryGetActive("自测工作流2", out gone)) return "Remove 后不应再取回";
+                return null;
+            }));
+
+            results.Add(Test("工作流：配置开关往返（v2.workflowEnabled 默认关 / 持久化）", () =>
+            {
+                var path = Path.Combine(Path.GetTempPath(), "pytools-selftest-wfcfg-" + Guid.NewGuid().ToString("N") + ".json");
+                try
+                {
+                    var cfg = AppConfig.Load(path);
+                    if (cfg.WorkflowEnabled) return "工作流默认应关闭";
+                    cfg.SaveWorkflowEnabled(true);
+                    if (!AppConfig.Load(path).WorkflowEnabled) return "开关未持久化";
+                    AppConfig.Load(path).SaveWorkflowEnabled(false);
+                    if (AppConfig.Load(path).WorkflowEnabled) return "关闭未持久化";
+                    return null;
+                }
+                finally { try { File.Delete(path); } catch { } }
+            }));
+
             var failed = 0;
             var lines = new List<string>();
             foreach (var r in results)

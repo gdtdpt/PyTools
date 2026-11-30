@@ -45,6 +45,10 @@ namespace PyTools.Core
         public List<WebSearchEngine> WebSearchEngines = WebSearch.Defaults();
         public string WebSearchDefault = WebSearch.DefaultEngineName;
 
+        // 工作流（2026-11-25）：开关关闭时搜索框不出现工作流条目、设置页仍可编辑；
+        // 工作流定义存独立 workflows.json，不走 config.json。
+        public bool WorkflowEnabled = false;
+
         private readonly string _path;
         private Dictionary<string, object> _raw = new Dictionary<string, object>();
         private readonly JavaScriptSerializer _serializer = new JavaScriptSerializer();
@@ -93,6 +97,7 @@ namespace PyTools.Core
             else
                 WebSearchEngines = WebSearch.Defaults();
             WebSearchDefault = GetString("v2.webSearchDefault", WebSearchDefault);
+            WorkflowEnabled = GetBool("v2.workflowEnabled", WorkflowEnabled);
             // 偏移只在语义版本匹配时信任（2026-11-12/13）：rc5 时代以错误坐标语义落盘的旧偏移、
             // 以及版本 2 的「全局单一偏移」都必须作废——无版本标记/版本不符一律按无记忆处理，
             // 下次呼出走默认位后重新落盘。
@@ -225,6 +230,14 @@ namespace PyTools.Core
             catch (Exception ex) { Logger.Error("save web search failed: " + ex.Message); }
         }
 
+        /// <summary>工作流开关写回（设置窗口改动后调用；工作流定义本体在 workflows.json）。</summary>
+        public void SaveWorkflowEnabled(bool enabled)
+        {
+            WorkflowEnabled = enabled;
+            try { _raw["v2.workflowEnabled"] = WorkflowEnabled; WriteBack(); }
+            catch (Exception ex) { Logger.Error("save workflow enabled failed: " + ex.Message); }
+        }
+
         /// <summary>把当前全部字段写回（设置窗口各项统一走这里，M2b）。</summary>
         public void Save()
         {
@@ -251,6 +264,7 @@ namespace PyTools.Core
             _raw["v2.webSearchEnabled"] = WebSearchEnabled;
             _raw["v2.webSearchEngines"] = WebSearch.ToRaw(WebSearchEngines);
             _raw["v2.webSearchDefault"] = WebSearchDefault;
+            _raw["v2.workflowEnabled"] = WorkflowEnabled;
             // 每屏位置记忆：无记忆时不写键（键缺失 = 读回空字典）。旧版「全局单一偏移」的扁平键
             // 一律清除——留着只会让后续版本或 v1 读到一个语义已废的坐标。
             _raw.Remove("v2.summonOffsetX");

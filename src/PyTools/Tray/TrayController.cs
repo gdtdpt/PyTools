@@ -18,6 +18,8 @@ namespace PyTools.Tray
         public event Action ExitRequested;
         public event Action RescanRequested;
         public event Action SettingsRequested;
+        /// <summary>用户点击了气泡（2026-11-25 工作流：后台执行完成/失败后点气泡唤回运行窗）。</summary>
+        public event Action BubbleClicked;
 
         public void Init()
         {
@@ -37,6 +39,7 @@ namespace PyTools.Tray
 
             _icon.ContextMenuStrip = menu;
             _icon.DoubleClick += (s, e) => Raise(OpenRequested);
+            _icon.BalloonTipClicked += (s, e) => Raise(BubbleClicked);
         }
 
         public void ShowBubble(string title, string text)

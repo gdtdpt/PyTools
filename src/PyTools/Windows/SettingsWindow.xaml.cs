@@ -4,7 +4,9 @@ using System.Collections.ObjectModel;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Media;
 using PyTools.Core;
 using PyTools.Native;
 
@@ -37,13 +39,24 @@ namespace PyTools.Windows
         private TextBlock _captureHint;
         private bool _webEnginePopulating; // 重建引擎行期间抑制复选框/单选事件
 
+        // 工作流（2026-11-25）：定义存 exe 旁 workflows.json；编辑区按选中项展开
+        private List<WorkflowDef> _workflows = new List<WorkflowDef>();
+        private string _workflowsPath = "";
+        private bool _workflowPopulating;   // 重建列表行期间抑制 SelectionChanged
+        private WorkflowDef _editing;       // 当前编辑的工作流（null = 收起编辑区）
+        private WorkflowStep _editingStep;  // 当前选中的步骤（null = 无表单）
+        private bool _argsTemplateDirty;    // 用户/AI 改过参数模板 → 换应用不覆盖
+        private TextBlock _argsNoteText;    // 应用表单的参数说明行
+        private TextBox _argsTemplateBox;   // 应用表单的参数模板框（AI 结果/换应用时同步）
+        private readonly string _initialPage; // 构造传入的初始分类页（null = 常规页默认）
+
         // AI 模型分组：后台拉取期间的填充抑制 + 当前选中（回滚基准）+ 拉取序号（刷新竞态）
         private bool _aiPopulating;
         private string _aiCurrentModel = "";
         private int _aiFetchSeq;
 
         public SettingsWindow(AppConfig config, AppIndex index, Func<string, string> hotkeyApplier,
-            Func<string, bool, string> clipboardHotkeyApplier, Func<string> positionResetter)
+            Func<string, bool, string> clipboardHotkeyApplier, Func<string> positionResetter, string initialPage = null)
         {
             InitializeComponent();
             // 窗口为定高布局（分栏后内容分页显示），仍按工作区封顶，兼顾小屏/缩放
@@ -53,6 +66,7 @@ namespace PyTools.Windows
             _hotkeyApplier = hotkeyApplier;
             _clipboardHotkeyApplier = clipboardHotkeyApplier;
             _positionResetter = positionResetter;
+            _initialPage = initialPage; // 工作流搜索入口直达用；Loaded 刷新完后切换
             SourceInitialized += (s, e) => SetDarkTitleBar();
         }
 
@@ -70,6 +84,7 @@ namespace PyTools.Windows
         {
             PageGeneral.Visibility = tag == "general" ? Visibility.Visible : Visibility.Collapsed;
             PageWebSearch.Visibility = tag == "websearch" ? Visibility.Visible : Visibility.Collapsed;
+            PageWorkflow.Visibility = tag == "workflow" ? Visibility.Visible : Visibility.Collapsed;
             PageClipboard.Visibility = tag == "clipboard" ? Visibility.Visible : Visibility.Collapsed;
             PageContextMenu.Visibility = tag == "contextmenu" ? Visibility.Visible : Visibility.Collapsed;
             PageAi.Visibility = tag == "ai" ? Visibility.Visible : Visibility.Collapsed;
@@ -103,11 +118,31 @@ namespace PyTools.Windows
             RefreshClipboardSection();
             RefreshCustomList();
             RefreshWebEngines();
+            RefreshWorkflowSection();
             _loaded = true;
             RefreshAiModels(); // 必须在 _loaded 之后：其入口有 !_loaded 守卫
             // XAML 里 IsChecked="True" 的 Checked 事件早于其他页字段创建，被 OnNavChanged 守卫丢弃：
-            // 这里按当前选中项显式落位（默认「常规」）
-            ShowPage("general");
+            // 这里按当前选中项显式落位（默认「常规」）；构造传入 initialPage 时直达对应页
+            if (_initialPage != null) NavigateTo(_initialPage); // 含左侧导航高亮
+            else ShowPage("general");
+        }
+
+        /// <summary>外部直达某分类页（工作流搜索入口 / 已开窗时切页）：勾选对应导航项触发 OnNavChanged。</summary>
+        public void NavigateTo(string tag)
+        {
+            RadioButton target;
+            switch (tag)
+            {
+                case "general": target = NavGeneral; break;
+                case "websearch": target = NavSearch; break;
+                case "workflow": target = NavWorkflow; break;
+                case "clipboard": target = NavClipboard; break;
+                case "contextmenu": target = NavContextMenu; break;
+                case "ai": target = NavAi; break;
+                case "apps": target = NavApps; break;
+                default: return;
+            }
+            target.IsChecked = true; // Checked → OnNavChanged → ShowPage
         }
 
         private void RefreshClipboardSection()
@@ -757,5 +792,949 @@ namespace PyTools.Windows
         }
 
         private void OnClose(object sender, RoutedEventArgs e) { Close(); }
+
+        // ---- 工作流（2026-11-25）：列表 + 编辑区 + 步骤类型专属表单 ----
+
+        private sealed class WorkflowListRow
+        {
+            public WorkflowDef Def;
+            public string Name { get { return Def.Name; } }
+            public string StepCount { get { return Def.Steps.Count + " 步"; } }
+        }
+
+        private sealed class StepListRow
+        {
+            // 绑定成员必须是属性（WPF 绑定不认字段，2026-11-25 探针实测徽章/摘要空白）
+            public WorkflowStep Step;
+            public int Index;
+            public string TypeBadge { get; set; }
+            public System.Windows.Media.Brush BadgeBackground { get; set; }
+            public System.Windows.Media.Brush BadgeForeground { get; set; }
+            public string Summary { get; set; }
+            public string DelayText { get { return Step.DelaySeconds.ToString(); } }
+        }
+
+        /// <summary>应用下拉条目：LaunchPath=启动依据（lnk/exe 原路径），PresetExe=参数档案匹配用（lnk 展开的 exe）。</summary>
+        private sealed class AppChoice
+        {
+            public string Name;
+            public string LaunchPath;
+            public string PresetExe;
+            public string Args;
+            public bool IsBrowse;
+            public List<string> PinyinVariants; // 构建时一次性展开缓存（2026-11-25 逐键 Expand 全量跑导致输入卡顿）
+            public override string ToString() { return Name; }
+        }
+
+        private void RefreshWorkflowSection()
+        {
+            _workflowsPath = WorkflowStore.DefaultPath(
+                System.IO.Path.GetDirectoryName(_config.FilePath));
+            _workflows = WorkflowStore.Load(_workflowsPath);
+            WorkflowEnabledCheck.IsChecked = _config.WorkflowEnabled;
+            RefreshWorkflowList();
+            SetHint(WorkflowHint, _config.WorkflowEnabled
+                ? "已启用：主搜索框输入工作流名即可一键运行（步骤按序点火，延时不校验服务是否就绪）"
+                : "已关闭：搜索框不出现工作流条目（编辑不受影响）");
+        }
+
+        private void RefreshWorkflowList()
+        {
+            _workflowPopulating = true;
+            try
+            {
+                var rows = new List<WorkflowListRow>();
+                foreach (var def in _workflows) rows.Add(new WorkflowListRow { Def = def });
+                WorkflowList.ItemsSource = null;
+                WorkflowList.ItemsSource = rows;
+                // 保持编辑中的行选中
+                for (var i = 0; i < rows.Count; i++)
+                    if (rows[i].Def == _editing) { WorkflowList.SelectedIndex = i; break; }
+            }
+            finally { _workflowPopulating = false; }
+            SetHint(WorkflowListHint, _workflows.Count == 0
+                ? "尚无工作流（可点「新增工作流」）"
+                : "共 " + _workflows.Count + " 个工作流，修改即时保存");
+        }
+
+        private void SaveWorkflows()
+        {
+            try { WorkflowStore.Save(_workflowsPath, _workflows); }
+            catch (Exception ex) { SetHint(WorkflowListHint, "保存失败：" + ex.Message); }
+        }
+
+        private void OnWorkflowEnabledChanged(object sender, RoutedEventArgs e)
+        {
+            if (!_loaded) return;
+            var enable = WorkflowEnabledCheck.IsChecked == true;
+            _config.SaveWorkflowEnabled(enable);
+            SetHint(WorkflowHint, enable
+                ? "已启用：主搜索框输入工作流名即可一键运行"
+                : "已关闭：搜索框不出现工作流条目（编辑不受影响）");
+        }
+
+        private void OnWorkflowAdd(object sender, RoutedEventArgs e)
+        {
+            if (!_loaded) return;
+            var name = "新工作流";
+            var n = 2;
+            while (_workflows.Exists(w => string.Equals(w.Name, name, StringComparison.OrdinalIgnoreCase)))
+                name = "新工作流" + n++;
+            var def = new WorkflowDef { Name = name };
+            _workflows.Add(def);
+            SaveWorkflows();
+            RefreshWorkflowList();
+            SelectWorkflow(def);
+            SetHint(WorkflowListHint, "已新增：修改名称并添加步骤（修改即时保存）");
+        }
+
+        private void OnWorkflowDelete(object sender, RoutedEventArgs e)
+        {
+            if (!_loaded) return;
+            var button = sender as Button;
+            var row = button != null ? button.DataContext as WorkflowListRow : null;
+            if (row == null) return;
+            var confirm = MessageBox.Show(this,
+                "确定删除工作流「" + row.Def.Name + "」？该操作不可恢复。",
+                "删除工作流", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) return;
+            _workflows.Remove(row.Def);
+            if (_editing == row.Def) CollapseWorkflowEditor();
+            SaveWorkflows();
+            RefreshWorkflowList();
+            SetHint(WorkflowListHint, "已删除：" + row.Def.Name);
+        }
+
+        private void OnWorkflowSelected(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_loaded || _workflowPopulating) return;
+            var row = WorkflowList.SelectedItem as WorkflowListRow;
+            if (row == null) return;
+            SelectWorkflow(row.Def);
+        }
+
+        private void SelectWorkflow(WorkflowDef def)
+        {
+            _editing = def;
+            _editingStep = null;
+            _argsTemplateDirty = false;
+            WorkflowEditor.Visibility = Visibility.Visible;
+            WorkflowNameBox.Text = def.Name;
+            SetHint(WorkflowNameHint, "工作流名即主搜索框的搜索词，须唯一");
+            RefreshStepList();
+            BuildStepEditor();
+        }
+
+        private void CollapseWorkflowEditor()
+        {
+            _editing = null;
+            _editingStep = null;
+            WorkflowEditor.Visibility = Visibility.Collapsed;
+            StepEditorHost.Content = null;
+        }
+
+        private void OnWorkflowEditorDone(object sender, RoutedEventArgs e)
+        {
+            CollapseWorkflowEditor();
+            RefreshWorkflowList();
+        }
+
+        private void OnWorkflowNameCommitted(object sender, RoutedEventArgs e)
+        {
+            if (!_loaded || _editing == null) return;
+            var value = WorkflowNameBox.Text.Trim();
+            if (value.Length == 0)
+            {
+                WorkflowNameBox.Text = _editing.Name;
+                SetHint(WorkflowNameHint, "名称不能为空");
+                return;
+            }
+            if (_workflows.Exists(w => w != _editing && string.Equals(w.Name, value, StringComparison.OrdinalIgnoreCase)))
+            {
+                WorkflowNameBox.Text = _editing.Name;
+                SetHint(WorkflowNameHint, "名称与其他工作流重复");
+                return;
+            }
+            if (value == _editing.Name) return;
+            _editing.Name = value;
+            SaveWorkflows();
+            RefreshWorkflowList();
+            SetHint(WorkflowNameHint, "名称已更新");
+        }
+
+        private void OnWorkflowNameKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                OnWorkflowNameCommitted(sender, e);
+                WorkflowNameBox.MoveFocus(new TraversalRequest(FocusNavigationDirection.Next));
+            }
+        }
+
+        private void RefreshStepList()
+        {
+            _workflowPopulating = true;
+            try
+            {
+                var rows = new List<StepListRow>();
+                if (_editing != null)
+                {
+                    for (var i = 0; i < _editing.Steps.Count; i++) rows.Add(MakeStepRow(_editing.Steps[i], i));
+                }
+                StepList.ItemsSource = null;
+                StepList.ItemsSource = rows;
+                for (var i = 0; i < rows.Count; i++)
+                    if (rows[i].Step == _editingStep) { StepList.SelectedIndex = i; break; }
+            }
+            finally { _workflowPopulating = false; }
+            SetHint(StepListHint, _editing != null && _editing.Steps.Count == 0
+                ? "还没有步骤（点「＋ 添加步骤」）"
+                : _editing != null ? "选中步骤行可在下方编辑明细" : "");
+        }
+
+        private StepListRow MakeStepRow(WorkflowStep step, int index)
+        {
+            string badge;
+            Brush bg, fg;
+            if (step.Type == WorkflowStepType.Cmd)
+            {
+                badge = "CMD";
+                bg = GetBrush("Accent.Soft");
+                fg = GetBrush("Accent");
+            }
+            else if (step.Type == WorkflowStepType.Path)
+            {
+                // 徽章语义 = 打开文件夹/网址（explorer 或默认浏览器），不用「路径」避免与执行路径混淆（2026-11-25 用户反馈）
+                badge = "文件夹/网址";
+                bg = GetBrush("Diff.Add.Bg");
+                fg = GetBrush("Text.Success");
+            }
+            else
+            {
+                badge = "应用";
+                bg = GetBrush("Diff.Gap.Bg");
+                fg = GetBrush("Text.Secondary");
+            }
+            return new StepListRow
+            {
+                Step = step,
+                Index = index,
+                TypeBadge = badge,
+                BadgeBackground = bg,
+                BadgeForeground = fg,
+                Summary = step.Summary(),
+            };
+        }
+
+        private System.Windows.Media.Brush GetBrush(string key)
+        {
+            return (System.Windows.Media.Brush)FindResource(key);
+        }
+
+        private void OnStepSelected(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_loaded || _workflowPopulating) return;
+            var row = StepList.SelectedItem as StepListRow;
+            _editingStep = row != null ? row.Step : null;
+            _argsTemplateDirty = _editingStep != null && _argsTemplateDirty; // 换步骤重置模板脏标记
+            if (_editingStep == null) _argsTemplateDirty = false;
+            BuildStepEditor();
+        }
+
+        private void OnStepAdd(object sender, RoutedEventArgs e)
+        {
+            if (!_loaded || _editing == null) return;
+            StepTypePopup.IsOpen = true;
+        }
+
+        private void OnStepTypeApp(object sender, RoutedEventArgs e)
+        {
+            AddStep(new WorkflowStep { Type = WorkflowStepType.App, ArgsTemplate = "{path}" });
+        }
+
+        private void OnStepTypeCmd(object sender, RoutedEventArgs e)
+        {
+            AddStep(new WorkflowStep { Type = WorkflowStepType.Cmd });
+        }
+
+        private void OnStepTypePath(object sender, RoutedEventArgs e)
+        {
+            AddStep(new WorkflowStep { Type = WorkflowStepType.Path });
+        }
+
+        private void AddStep(WorkflowStep step)
+        {
+            StepTypePopup.IsOpen = false;
+            _editing.Steps.Add(step);
+            _editingStep = step;
+            _argsTemplateDirty = false;
+            SaveWorkflows();
+            RefreshStepList();
+            BuildStepEditor();
+            SetHint(StepListHint, "已添加步骤：请在下方表单填写明细");
+        }
+
+        private void OnStepDelete(object sender, RoutedEventArgs e)
+        {
+            if (!_loaded || _editing == null) return;
+            var button = sender as Button;
+            var row = button != null ? button.DataContext as StepListRow : null;
+            if (row == null) return;
+            _editing.Steps.RemoveAt(row.Index);
+            if (_editingStep == row.Step) { _editingStep = null; StepEditorHost.Content = null; }
+            SaveWorkflows();
+            RefreshStepList();
+        }
+
+        private void OnStepDelayCommitted(object sender, RoutedEventArgs e)
+        {
+            if (!_loaded || _editing == null) return;
+            var box = sender as TextBox;
+            var row = box != null ? box.DataContext as StepListRow : null;
+            if (row == null) return;
+            int seconds;
+            if (!int.TryParse(box.Text.Trim(), out seconds) || seconds < 0) seconds = row.Step.DelaySeconds;
+            if (seconds > 3600) seconds = 3600;
+            if (seconds != row.Step.DelaySeconds)
+            {
+                row.Step.DelaySeconds = seconds;
+                SaveWorkflows();
+                SetHint(StepListHint, "延时已更新：" + seconds + "s");
+            }
+            if (box.Text.Trim() != seconds.ToString()) box.Text = seconds.ToString(); // 非法值回滚
+        }
+
+        // ---- 步骤编辑表单（按类型构建）----
+
+        private void BuildStepEditor()
+        {
+            StepEditorHost.Content = null;
+            _argsNoteText = null;
+            _argsTemplateBox = null;
+            if (_editing == null || _editingStep == null) return;
+            var step = _editingStep;
+            var panel = new StackPanel();
+
+            if (step.Type == WorkflowStepType.App)
+            {
+                panel.Children.Add(MakeLabelRow("应用", MakeAppCombo(step), 0));
+                panel.Children.Add(MakeLabelRow("打开路径", MakePathPickerRow(step, value =>
+                {
+                    step.OpenPath = value;
+                    SaveWorkflows();
+                }), 8));
+                var argsBox = new TextBox
+                {
+                    Height = 26,
+                    VerticalContentAlignment = VerticalAlignment.Center,
+                    ToolTip = "{path} 会被替换为「打开路径」（含空格自动加引号）；模板不含 {path} 则不传路径"
+                };
+                argsBox.Text = step.ArgsTemplate;
+                _argsTemplateBox = argsBox;
+                argsBox.LostFocus += (s, ev) =>
+                {
+                    step.ArgsTemplate = argsBox.Text;
+                    _argsTemplateDirty = true;
+                    SaveWorkflows();
+                };
+                panel.Children.Add(MakeLabelRow("启动参数", argsBox, 8));
+
+                var note = new TextBlock
+                {
+                    FontSize = 12,
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = GetBrush("Text.Secondary"),
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Text = WorkflowArgs.PresetNote(step.Exe)
+                };
+                _argsNoteText = note;
+                panel.Children.Add(note);
+
+                var aiStatus = AiClient.Status();
+                if (aiStatus.Available)
+                {
+                    var aiButton = new Button { Content = "问 AI 该如何启动", Margin = new Thickness(0, 8, 0, 0) };
+                    aiButton.Click += (s, ev) => OnAskAiLaunchArgs(aiButton, step, note);
+                    panel.Children.Add(aiButton);
+                }
+                else
+                {
+                    panel.Children.Add(new TextBlock
+                    {
+                        FontSize = 12,
+                        Foreground = GetBrush("Text.Placeholder"),
+                        Margin = new Thickness(0, 8, 0, 0),
+                        Text = "配置 AI 后（AI 页）可让 AI 推荐该应用的启动参数"
+                    });
+                }
+            }
+            else if (step.Type == WorkflowStepType.Cmd)
+            {
+                panel.Children.Add(MakeLabelRow("项目目录", MakePathPickerRow(step, value =>
+                {
+                    step.Dir = value;
+                    SaveWorkflows();
+                }), 0));
+                var commandBox = new TextBox
+                {
+                    Height = 26,
+                    VerticalContentAlignment = VerticalAlignment.Center,
+                    Text = step.Command,
+                    ToolTip = "将在新 CMD 窗口中执行（窗口保持打开，适合 npm run dev 等常驻服务）"
+                };
+                commandBox.LostFocus += (s, ev) => { step.Command = commandBox.Text; SaveWorkflows(); RefreshStepList(); };
+                panel.Children.Add(MakeLabelRow("命令", commandBox, 8));
+                panel.Children.Add(new TextBlock
+                {
+                    FontSize = 12,
+                    Foreground = GetBrush("Text.Secondary"),
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Text = "命令将在指定目录的新 CMD 窗口执行，PyTools 不管理其生命周期。"
+                });
+            }
+            else
+            {
+                panel.Children.Add(MakeLabelRow("文件夹或网址", MakePathPickerRow(step, value =>
+                {
+                    step.Target = value;
+                    SaveWorkflows();
+                    RefreshStepList();
+                }), 0));
+                panel.Children.Add(new TextBlock
+                {
+                    FontSize = 12,
+                    Foreground = GetBrush("Text.Secondary"),
+                    Margin = new Thickness(0, 4, 0, 0),
+                    Text = "输入文件夹路径用资源管理器打开，输入 http(s) 网址用默认浏览器打开。"
+                });
+            }
+
+            StepEditorHost.Content = panel;
+        }
+
+        private async void OnAskAiLaunchArgs(Button button, WorkflowStep step, TextBlock note)
+        {
+            button.IsEnabled = false;
+            button.Content = "询问中…";
+            try
+            {
+                var pathKind = "文件夹";
+                var path = (step.OpenPath ?? "").Trim();
+                if (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) pathKind = "网址";
+                else if (System.IO.File.Exists(path)) pathKind = "文件";
+                var result = await AiClient.SuggestLaunchArgsAsync(
+                    System.IO.Path.GetFileNameWithoutExtension(step.Exe), step.Exe, pathKind);
+                if (result.Ok)
+                {
+                    step.ArgsTemplate = result.ArgsTemplate;
+                    _argsTemplateDirty = true;
+                    SaveWorkflows();
+                    if (_argsTemplateBox != null) _argsTemplateBox.Text = result.ArgsTemplate;
+                    note.Text = result.Note.Length > 0 ? result.Note : WorkflowArgs.PresetNote(step.Exe);
+                    SetHint(StepListHint, "AI 已给出启动参数模板：" + result.ArgsTemplate);
+                }
+                else
+                {
+                    SetHint(StepListHint, "AI 未能给出建议：" + result.Error + "（可手动填写参数模板）");
+                }
+            }
+            finally
+            {
+                button.IsEnabled = true;
+                button.Content = "问 AI 该如何启动";
+            }
+        }
+
+        /// <summary>应用选择框（2026-11-25 用户反馈：两件套「下拉 + 下方筛选框」操作别扭）：
+        /// 自绘单输入框 + 实时过滤浮层——输入即按名称/路径/拼音首字母包含匹配并过滤，
+        /// 点右侧箭头展开全部，↓↑ 选择、Enter 确认、Esc 关浮层恢复已选文本，「浏览其他程序…」始终兜底可见。
+        /// 视觉沿用 ComboBox 隐式样式的令牌与 ComboBoxItem 行样式。</summary>
+        private FrameworkElement MakeAppCombo(WorkflowStep step)
+        {
+            var choices = BuildAppChoices();
+            AppChoice committed = null;
+            foreach (var c in choices)
+                if (!c.IsBrowse && string.Equals(c.LaunchPath, step.Exe, StringComparison.OrdinalIgnoreCase))
+                {
+                    committed = c;
+                    break;
+                }
+
+            var root = new Grid { Height = 26 };
+
+            var box = new TextBox
+            {
+                Padding = new Thickness(8, 0, 26, 0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = "输入名称 / 路径 / 拼音首字母筛选；↓↑ 选择，Enter 确认，Esc 恢复"
+            };
+            var hint = new TextBlock
+            {
+                Text = "搜索并选择应用（名称 / 路径 / 拼音首字母）",
+                Foreground = GetBrush("Text.Placeholder"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(17, 0, 0, 0), // 初值；Loaded 后按光标实测 x 重设（PositionHint）
+                IsHitTestVisible = false
+            };
+
+            // 占位起点运行时测量（2026-11-27 用户约定：光标不紧贴占位首字，间隔 ~5px）。
+            // 光标真实 x 无法静态推算——模板 Border + PART_ContentHost Margin(Padding) 与 TextBox
+            // 内部 padding 叠加出的实际文本起点比「border+padding」更靠右（历史上 margin
+            // 3/9/11/13 DIP 四次硬编码全翻车）——用 GetRectFromCharacterIndex(0) 拿光标位，
+            // 加光标宽（≈1 DIP）+ 2.5 DIP 间隔（200% DPI 下即 5px），任意 DPI 恒成立。
+            void PositionHint()
+            {
+                box.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    var r0 = box.GetRectFromCharacterIndex(0);
+                    hint.Margin = new Thickness(r0.X + 3.5, 0, 0, 0);
+                }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            }
+            box.Loaded += (s, e) => PositionHint();
+
+            // 右侧箭头：透明热区 + 自绘箭头（沿用 ComboBox 模板同款视觉）
+            var arrowHot = new Border
+            {
+                Width = 26,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand
+            };
+            var arrow = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M0,0 L4,4 L8,0"),
+                Stroke = GetBrush("Text.Secondary"),
+                StrokeThickness = 1.3,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 9, 1),
+                IsHitTestVisible = false
+            };
+
+            // 浮层：仿 ComboBox 下拉（同样的外边距 / 令牌 / 阴影），行用 ComboBoxItem 吃既有行样式
+            var listPanel = new StackPanel();
+            var scroll = new ScrollViewer
+            {
+                Margin = new Thickness(3),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = listPanel
+            };
+            var dropBorder = new Border
+            {
+                Background = GetBrush("Bg.Input"),
+                BorderBrush = GetBrush("Border.Input"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                MaxHeight = 232,
+                SnapsToDevicePixels = true,
+                Child = scroll,
+                Effect = TryFindResource("Fx.WindowShadow") as System.Windows.Media.Effects.Effect
+            };
+            dropBorder.SetBinding(FrameworkElement.MinWidthProperty,
+                new System.Windows.Data.Binding("ActualWidth") { Source = root });
+            var dropHost = new Grid { Margin = new Thickness(8, 3, 8, 10) };
+            dropHost.Children.Add(dropBorder);
+            var popup = new Popup
+            {
+                AllowsTransparency = true,
+                Placement = PlacementMode.Bottom,
+                PlacementTarget = root,
+                VerticalOffset = -3,
+                HorizontalOffset = -8,
+                StaysOpen = false,
+                Focusable = false,
+                PopupAnimation = PopupAnimation.None, // 逐键重刷内容，Fade 动画会放大「等一拍才显示」的延迟感（2026-11-25 用户反馈卡顿）
+                Child = dropHost
+            };
+
+            bool suppressRestore = false;  // 提交路径主动关浮层：Closed 处理器不回滚文本（Closed 异步触发，提交处置 true、消费处清零）
+            bool programmaticText = false; // 程序写文本期间不做过滤/开浮层
+            Action<string> setText = value =>
+            {
+                programmaticText = true;
+                try { box.Text = value; }
+                finally { programmaticText = false; }
+                hint.Visibility = box.Text.Length > 0 ? Visibility.Collapsed : Visibility.Visible;
+            };
+            setText(committed != null ? committed.Name : "");
+
+            Func<AppChoice, string, bool> matches = (c, q) =>
+            {
+                if (c.IsBrowse) return true; // 浏览兜底始终可见
+                if (q.Length == 0) return true;
+                if (c.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if ((c.PresetExe ?? "").IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (c.LaunchPath != null && c.LaunchPath.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (c.PinyinVariants != null) // 预缓存（BuildAppChoices 时展开），逐键零拼音开销
+                    foreach (var initials in c.PinyinVariants)
+                        if (initials.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                return false;
+            };
+
+            void Rebuild()
+            {
+                listPanel.Children.Clear();
+                var q = box.Text.Trim();
+                const int maxRows = 50; // 渲染上限：无虚拟化的 StackPanel 全量建视觉树逐键重刷会卡（2026-11-25 用户反馈）
+                var shown = 0;
+                foreach (var c in choices)
+                {
+                    if (!matches(c, q)) continue;
+                    if (shown >= maxRows)
+                    {
+                        var more = new ComboBoxItem { Focusable = false, IsEnabled = false };
+                        more.Content = new TextBlock
+                        {
+                            Text = "结果过多，仅显示前 " + maxRows + " 条，请继续输入缩小范围",
+                            Foreground = GetBrush("Text.Secondary"),
+                            FontSize = 11,
+                            Margin = new Thickness(10, 4, 10, 4)
+                        };
+                        listPanel.Children.Add(more);
+                        break;
+                    }
+                    var captured = c;
+                    var item = new ComboBoxItem { Tag = captured, Focusable = false };
+                    item.Content = MakeAppChoiceRow(captured);
+                    // 必须走 Preview：ListBoxItem（ComboBoxItem 基类）按下捕获鼠标、抬起把
+                    // MouseLeftButtonUp 标 Handled，普通 += 处理器收不到（2026-11-27 用户反馈点击选不中）
+                    item.PreviewMouseLeftButtonUp += (s2, e2) => Commit(captured);
+                    listPanel.Children.Add(item);
+                    shown++;
+                }
+                HighlightAt(0);
+            }
+
+            void HighlightAt(int index)
+            {
+                int seen = 0;
+                foreach (var child in listPanel.Children)
+                {
+                    var item = child as ComboBoxItem;
+                    if (item == null || !item.IsEnabled) continue; // 跳过「结果过多」禁用提示行，避免高亮移上去
+                    item.IsSelected = seen == index;
+                    if (item.IsSelected) item.BringIntoView();
+                    seen++;
+                }
+            }
+
+            void MoveHighlight(int delta)
+            {
+                int count = 0, current = 0;
+                foreach (var child in listPanel.Children)
+                {
+                    var item = child as ComboBoxItem;
+                    if (item == null || !item.IsEnabled) continue;
+                    if (item.IsSelected) current = count;
+                    count++;
+                }
+                if (count == 0) return;
+                int next = Math.Max(0, Math.Min(count - 1, current + delta));
+                if (next != current) HighlightAt(next);
+            }
+
+            AppChoice SelectedChoice()
+            {
+                foreach (var child in listPanel.Children)
+                {
+                    var item = child as ComboBoxItem;
+                    if (item != null && item.IsEnabled && item.IsSelected) return item.Tag as AppChoice;
+                }
+                return null;
+            }
+
+            void Commit(AppChoice choice)
+            {
+                if (choice == null) return;
+                if (choice.IsBrowse)
+                {
+                    var dialog = new Microsoft.Win32.OpenFileDialog
+                    {
+                        Title = "选择程序",
+                        Filter = "程序 (*.exe;*.lnk)|*.exe;*.lnk|所有文件 (*.*)|*.*"
+                    };
+                    if (dialog.ShowDialog(this) == true)
+                    {
+                        var browsed = MakeChoiceFromFile(dialog.FileName);
+                        var list = new List<AppChoice> { browsed };
+                        foreach (var c in choices) if (!c.IsBrowse) list.Add(c);
+                        list.Add(new AppChoice { Name = "浏览其他程序…", IsBrowse = true });
+                        choices = list;
+                        committed = browsed;
+                        suppressRestore = true;
+                        popup.IsOpen = false;
+                        setText(browsed.Name);
+                        ApplyAppChoice(step, browsed);
+                    }
+                    else
+                    {
+                        suppressRestore = true;
+                        popup.IsOpen = false;
+                    }
+                    return;
+                }
+                committed = choice;
+                suppressRestore = true;
+                popup.IsOpen = false;
+                setText(choice.Name);
+                ApplyAppChoice(step, choice);
+            }
+
+            void OpenFull()
+            {
+                setText(""); // 箭头意图是「看全部」：清掉筛选文本，关闭时不提交则恢复已选名
+                popup.IsOpen = true;
+                Rebuild();
+            }
+
+            box.TextChanged += (s, e) =>
+            {
+                if (programmaticText) return;
+                hint.Visibility = box.Text.Length > 0 ? Visibility.Collapsed : Visibility.Visible;
+                if (!popup.IsOpen) popup.IsOpen = true;
+                Rebuild();
+            };
+            // 必须走 PreviewKeyDown：TextBoxBase 类处理器把 ↑↓ 标 Handled（光标移动），
+            // 普通 KeyDown += 处理器收不到（2026-11-27 用户反馈方向键无效）
+            box.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Down)
+                {
+                    e.Handled = true;
+                    if (!popup.IsOpen) { OpenFull(); return; }
+                    MoveHighlight(1);
+                }
+                else if (e.Key == Key.Up)
+                {
+                    if (popup.IsOpen)
+                    {
+                        e.Handled = true;
+                        MoveHighlight(-1);
+                    }
+                }
+                else if (e.Key == Key.Enter)
+                {
+                    if (popup.IsOpen)
+                    {
+                        e.Handled = true;
+                        var picked = SelectedChoice();
+                        if (picked != null) Commit(picked);
+                    }
+                }
+                else if (e.Key == Key.Escape && popup.IsOpen)
+                {
+                    e.Handled = true;
+                    popup.IsOpen = false; // Closed 处理器恢复已选文本
+                }
+            };
+            arrowHot.MouseLeftButtonUp += (s, e) =>
+            {
+                e.Handled = true;
+                if (popup.IsOpen) popup.IsOpen = false;
+                else
+                {
+                    box.Focus();
+                    OpenFull();
+                }
+            };
+            popup.Closed += (s, e) =>
+            {
+                listPanel.Children.Clear();
+                if (suppressRestore)
+                {
+                    suppressRestore = false;
+                    return;
+                }
+                setText(committed != null ? committed.Name : "");
+            };
+
+            root.Children.Add(box);
+            root.Children.Add(hint);
+            root.Children.Add(arrow);
+            root.Children.Add(arrowHot);
+            return root;
+        }
+
+        /// <summary>应用选择行：名称 + 右侧路径灰色小字（浏览项路径为空）。</summary>
+        private FrameworkElement MakeAppChoiceRow(AppChoice c)
+        {
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            // 名称不设局部前景：继承 ComboBoxItem 行样式（选中变蓝字）
+            var name = new TextBlock
+            {
+                Text = c.Name,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            var path = new TextBlock
+            {
+                Text = c.IsBrowse ? "" : (c.LaunchPath ?? ""),
+                Foreground = GetBrush("Text.Secondary"),
+                FontSize = 11,
+                MaxWidth = 240,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(name, 0);
+            Grid.SetColumn(path, 1);
+            grid.Children.Add(name);
+            grid.Children.Add(path);
+            grid.ToolTip = c.IsBrowse ? "弹出文件对话框选择任意程序" : c.LaunchPath;
+            return grid;
+        }
+
+        private List<AppChoice> BuildAppChoices()
+        {
+            var result = new List<AppChoice>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in _index.Apps)
+            {
+                if (entry.IsCommand || string.IsNullOrEmpty(entry.Path)) continue;
+                var key = entry.TargetPath.Length > 0 ? entry.TargetPath : entry.Path;
+                if (!seen.Add(entry.Name + "|" + key)) continue;
+                result.Add(new AppChoice
+                {
+                    Name = entry.Name,
+                    LaunchPath = entry.Path,
+                    PresetExe = key,
+                    Args = entry.Args ?? "",
+                    PinyinVariants = Pinyin.Ready ? Pinyin.Expand(entry.Name) : null
+                });
+            }
+            result.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            result.Add(new AppChoice { Name = "浏览其他程序…", IsBrowse = true });
+            return result;
+        }
+
+        private AppChoice MakeChoiceFromFile(string path)
+        {
+            if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                ShellLink.LinkInfo info;
+                if (ShellLink.TryResolve(path, out info))
+                {
+                    return new AppChoice
+                    {
+                        Name = System.IO.Path.GetFileNameWithoutExtension(path),
+                        LaunchPath = path,
+                        PresetExe = info.Target,
+                        Args = info.Arguments ?? ""
+                    };
+                }
+                return new AppChoice
+                {
+                    Name = System.IO.Path.GetFileNameWithoutExtension(path),
+                    LaunchPath = path,
+                    PresetExe = path,
+                    Args = ""
+                };
+            }
+            return new AppChoice
+            {
+                Name = System.IO.Path.GetFileNameWithoutExtension(path),
+                LaunchPath = path,
+                PresetExe = path,
+                Args = ""
+            };
+        }
+
+        private void ApplyAppChoice(WorkflowStep step, AppChoice choice)
+        {
+            step.Exe = choice.LaunchPath;
+            if (!_argsTemplateDirty)
+                step.ArgsTemplate = WorkflowArgs.PresetTemplate(choice.PresetExe, choice.Args);
+            SaveWorkflows();
+            RefreshStepList();
+            if (_argsTemplateBox != null) _argsTemplateBox.Text = step.ArgsTemplate;
+            if (_argsNoteText != null) _argsNoteText.Text = WorkflowArgs.PresetNote(choice.PresetExe);
+            SetHint(StepListHint, "应用已设置：" + choice.Name);
+        }
+
+        /// <summary>「路径 + 浏览」行：文本框 + 文件夹浏览按钮（网址手动输入）。</summary>
+        private Grid MakePathPickerRow(WorkflowStep step, Action<string> commit)
+        {
+            var box = new TextBox
+            {
+                Height = 26,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Text = CurrentPathValue(step)
+            };
+            box.LostFocus += (s, ev) =>
+            {
+                if (box.Text != CurrentPathValue(step))
+                {
+                    commit(box.Text.Trim());
+                }
+            };
+            box.KeyDown += (s, ev) =>
+            {
+                if (ev.Key == Key.Enter)
+                {
+                    ev.Handled = true;
+                    commit(box.Text.Trim());
+                    box.MoveFocus(new TraversalRequest(FocusNavigationDirection.Next));
+                }
+            };
+            var browse = new Button { Content = "浏览…", Margin = new Thickness(8, 0, 0, 0) };
+            browse.Click += (s, ev) =>
+            {
+                using (var dialog = new System.Windows.Forms.FolderBrowserDialog())
+                {
+                    dialog.ShowNewFolderButton = false;
+                    var current = box.Text.Trim();
+                    if (System.IO.Directory.Exists(current)) dialog.SelectedPath = current;
+                    if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                    {
+                        box.Text = dialog.SelectedPath;
+                        commit(dialog.SelectedPath);
+                    }
+                }
+            };
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetColumn(box, 0);
+            Grid.SetColumn(browse, 1);
+            grid.Children.Add(box);
+            grid.Children.Add(browse);
+            return grid;
+        }
+
+        private static string CurrentPathValue(WorkflowStep step)
+        {
+            if (step.Type == WorkflowStepType.Cmd) return step.Dir;
+            if (step.Type == WorkflowStepType.Path) return step.Target;
+            return step.OpenPath;
+        }
+
+        /// <summary>标签行：左标签 + 右内容（content 内部自行布局）。</summary>
+        private Grid MakeLabelRow(string label, FrameworkElement content, double topMargin)
+        {
+            var grid = new Grid { Margin = new Thickness(0, topMargin, 0, 0) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) }); // 2026-11-25：64 装不下 6 字标签「文件夹或网址」（72+），溢出被输入框盖住
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var text = new TextBlock
+            {
+                Text = label,
+                VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 12,
+                Foreground = GetBrush("Text.Secondary")
+            };
+            Grid.SetColumn(text, 0);
+            Grid.SetColumn(content, 1);
+            grid.Children.Add(text);
+            grid.Children.Add(content);
+            return grid;
+        }
     }
 }

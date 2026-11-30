@@ -122,6 +122,10 @@
                                  Style="{StaticResource NavItemStyle}"
                                  HorizontalAlignment="Stretch" Margin="0,0,0,2"
                                  Tag="websearch" Checked="OnNavChanged"/>
+                    <RadioButton x:Name="NavWorkflow" GroupName="SettingsNav" Content="工作流"
+                                 Style="{StaticResource NavItemStyle}"
+                                 HorizontalAlignment="Stretch" Margin="0,0,0,2"
+                                 Tag="workflow" Checked="OnNavChanged"/>
                     <RadioButton x:Name="NavClipboard" GroupName="SettingsNav" Content="剪贴板"
                                  Style="{StaticResource NavItemStyle}"
                                  HorizontalAlignment="Stretch" Margin="0,0,0,2"
@@ -456,6 +460,162 @@
                         </StackPanel>
                     </StackPanel>
 
+                    <!-- ============ 工作流（2026-11-25） ============ -->
+                    <StackPanel x:Name="PageWorkflow" Visibility="Collapsed">
+                        <TextBlock Text="工作流"
+                                   FontSize="14" FontWeight="Bold"
+                                   Foreground="{DynamicResource Text.Primary}"
+                                   Margin="0,0,0,8"/>
+                        <CheckBox x:Name="WorkflowEnabledCheck"
+                                  Content="启用工作流（主搜索框搜工作流名，回车一键运行）"
+                                  Margin="0,4"
+                                  Checked="OnWorkflowEnabledChanged" Unchecked="OnWorkflowEnabledChanged"/>
+                        <TextBlock x:Name="WorkflowHint" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource Text.Secondary}" Margin="0,2,0,10"/>
+
+                        <ListBox x:Name="WorkflowList" MaxHeight="170"
+                                 Background="{DynamicResource Bg.Input}"
+                                 BorderBrush="{DynamicResource Border.Input}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 SelectionChanged="OnWorkflowSelected">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Padding" Value="0"/>
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="2,1">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="44"/>
+                                            <ColumnDefinition Width="24"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding Name}" FontSize="12.5"
+                                                   VerticalAlignment="Center" Margin="4,0"
+                                                   Foreground="{DynamicResource Text.Primary}"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding StepCount}" FontSize="12"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource Text.Secondary}"/>
+                                        <Button Grid.Column="2" Content="×" Width="22" Height="22" Padding="0"
+                                                FontSize="12" Click="OnWorkflowDelete" ToolTip="删除该工作流"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <Button x:Name="WorkflowAddButton" Content="新增工作流" Click="OnWorkflowAdd"/>
+                            <TextBlock x:Name="WorkflowListHint" Text="" VerticalAlignment="Center" Margin="12,0,0,0"
+                                       FontSize="12" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource Text.Secondary}"/>
+                        </StackPanel>
+
+                        <!-- 编辑区：选中工作流后展开；步骤行选中后下方出现类型专属表单 -->
+                        <Border x:Name="WorkflowEditor" Visibility="Collapsed"
+                                BorderBrush="{DynamicResource Border.Input}" BorderThickness="1"
+                                CornerRadius="{DynamicResource Radius.Control}"
+                                Padding="12,10" Margin="0,10,0,0">
+                            <StackPanel>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="名称" VerticalAlignment="Center" FontSize="12"
+                                               Foreground="{DynamicResource Text.Secondary}"/>
+                                    <TextBox x:Name="WorkflowNameBox" Grid.Column="1" Height="26" Padding="6,0"
+                                             VerticalContentAlignment="Center" Margin="8,0,0,0"
+                                             LostFocus="OnWorkflowNameCommitted" KeyDown="OnWorkflowNameKeyDown"
+                                             ToolTip="工作流名即主搜索框的搜索词，须唯一"/>
+                                    <Button x:Name="WorkflowEditorDoneButton" Grid.Column="2" Content="完成"
+                                            Margin="8,0,0,0" Click="OnWorkflowEditorDone"
+                                            ToolTip="收起编辑区"/>
+                                </Grid>
+                                <TextBlock x:Name="WorkflowNameHint" FontSize="12"
+                                           Foreground="{DynamicResource Text.Secondary}" Margin="0,2,0,0"/>
+
+                                <TextBlock Text="步骤（自上而下依次执行；延时 = 本步执行后等 N 秒再执行下一步）"
+                                           Foreground="{DynamicResource Text.Secondary}" Margin="0,10,0,4" FontSize="12"/>
+                                <ListBox x:Name="StepList" MaxHeight="170"
+                                         Background="{DynamicResource Bg.Input}"
+                                         BorderBrush="{DynamicResource Border.Input}"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                         SelectionChanged="OnStepSelected">
+                                    <ListBox.ItemContainerStyle>
+                                        <Style TargetType="ListBoxItem">
+                                            <Setter Property="Padding" Value="0"/>
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                        </Style>
+                                    </ListBox.ItemContainerStyle>
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid Margin="2,1">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="64"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="86"/>
+                                                    <ColumnDefinition Width="24"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Background="{Binding BadgeBackground}"
+                                                        CornerRadius="3" Padding="4,1" VerticalAlignment="Center"
+                                                        HorizontalAlignment="Left">
+                                                    <TextBlock Text="{Binding TypeBadge}" FontSize="11"
+                                                               Foreground="{Binding BadgeForeground}"/>
+                                                </Border>
+                                                <TextBlock Grid.Column="1" Text="{Binding Summary}" FontSize="12.5"
+                                                           VerticalAlignment="Center" Margin="6,0"
+                                                           Foreground="{DynamicResource Text.Primary}"
+                                                           TextTrimming="CharacterEllipsis"/>
+                                                <StackPanel Grid.Column="2" Orientation="Horizontal"
+                                                            VerticalAlignment="Center">
+                                                    <TextBlock Text="延时" FontSize="12" VerticalAlignment="Center"
+                                                               Foreground="{DynamicResource Text.Secondary}"/>
+                                                    <TextBox Tag="delay" Text="{Binding DelayText, Mode=OneWay}"
+                                                             Width="34" Height="22" Padding="3,0" FontSize="12"
+                                                             Margin="4,0,0,0" VerticalContentAlignment="Center"
+                                                             LostFocus="OnStepDelayCommitted"/>
+                                                    <TextBlock Text="s" FontSize="12" VerticalAlignment="Center"
+                                                               Margin="2,0,0,0"
+                                                               Foreground="{DynamicResource Text.Secondary}"/>
+                                                </StackPanel>
+                                                <Button Grid.Column="3" Content="×" Width="22" Height="22" Padding="0"
+                                                        FontSize="12" Click="OnStepDelete" ToolTip="删除该步骤"/>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                    <Button x:Name="AddStepButton" Content="＋ 添加步骤" Click="OnStepAdd"/>
+                                    <TextBlock x:Name="StepListHint" Text="" VerticalAlignment="Center" Margin="12,0,0,0"
+                                               FontSize="12" Foreground="{DynamicResource Text.Secondary}"/>
+                                </StackPanel>
+
+                                <!-- 类型选择卡片（Popup，点卡片即选） -->
+                                <Popup x:Name="StepTypePopup" PlacementTarget="{Binding ElementName=AddStepButton}"
+                                       Placement="Bottom" StaysOpen="False" AllowsTransparency="True">
+                                    <Border Background="{DynamicResource Bg.Window}"
+                                            BorderBrush="{DynamicResource Border.Window}" BorderThickness="1"
+                                            CornerRadius="{DynamicResource Radius.Control}" Padding="10" Margin="0,4,8,8">
+                                        <StackPanel>
+                                            <Button Content="打开应用（Git Bash、VS Code、浏览器…）"
+                                                    Click="OnStepTypeApp" Margin="0,0,0,6" HorizontalAlignment="Stretch"/>
+                                            <Button Content="运行 CMD 命令（指定目录新开窗口执行）"
+                                                    Click="OnStepTypeCmd" Margin="0,0,0,6" HorizontalAlignment="Stretch"/>
+                                            <Button Content="打开文件夹 / 网址"
+                                                    Click="OnStepTypePath" HorizontalAlignment="Stretch"/>
+                                        </StackPanel>
+                                    </Border>
+                                </Popup>
+
+                                <!-- 步骤表单（按类型代码构建） -->
+                                <ContentControl x:Name="StepEditorHost" Margin="0,10,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
                 </Grid>
             </ScrollViewer>
         </Grid>
@@ -469,3 +629,4 @@
         </Border>
     </Grid>
 </Window>
+

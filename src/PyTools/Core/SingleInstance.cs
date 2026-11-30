@@ -1,4 +1,4 @@
-﻿using System;
+﻿﻿using System;
 using System.IO;
 using System.Threading;
 
@@ -17,19 +17,22 @@ namespace PyTools.Core
         public const string AddAppSignalName = @"Local\PyTools.V2.AddAppSignal";
         public const string AddAppFileName = "add-app.msg";
 
+        /// <summary>锁名后缀（--bench/--selftest 类诊断实例用）：与用户正在运行的正式实例隔离互斥体。</summary>
+        public static string Suffix = "";
+
         private Mutex _mutex;
         private EventWaitHandle _signal;
 
         /// <summary>尝试成为唯一实例。false 表示已有实例在运行。</summary>
         public bool TryAcquire()
         {
-            _mutex = new Mutex(true, MutexName, out var createdNew);
+            _mutex = new Mutex(true, MutexName + Suffix, out var createdNew);
             if (!createdNew)
             {
                 _mutex.Dispose(); _mutex = null;
                 return false;
             }
-            _signal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName);
+            _signal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName + Suffix);
             return true;
         }
 

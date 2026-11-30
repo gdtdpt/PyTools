@@ -23,6 +23,7 @@ namespace PyTools.Core
         {
             if (_loaded) return;
             _loaded = true;
+            var sw = System.Diagnostics.Stopwatch.StartNew(); // 首次加载耗时打点（诊断「呼出首键卡一下」）
             try
             {
                 using (var stream = Assembly.GetExecutingAssembly()
@@ -58,6 +59,10 @@ namespace PyTools.Core
             catch
             {
                 Map.Clear(); // 表损坏时静默降级：仅精确关键词可搜，不影响其它功能
+            }
+            finally
+            {
+                Logger.Debug("pinyin table loaded chars=" + Map.Count + " elapsed=" + sw.ElapsedMilliseconds + "ms");
             }
         }
 

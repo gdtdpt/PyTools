@@ -596,6 +596,121 @@ namespace PyTools.Core
                 : new AiTranslateResult { Error = "AI 未返回译文" };
         }
 
+        // ---- 工作流「打开应用」启动参数单推荐（2026-11-25 工作流功能）----
+        // 协议只允许一个推荐（argsTemplate + note），不给参数列表 —— 界面零列表；
+        // 结果按 exe 路径缓存在内存（会话级），重复配置不重复烧 token。
+
+        private const int LaunchArgsTimeoutMs = 30000;
+
+        private const string LaunchArgsPrompt =
+            "你是 Windows 应用启动参数助手。用户给出应用名、可执行文件路径（exe 或 lnk）和要传给它的目标类型（文件夹/文件/网址）。\n" +
+            "请给出该应用接收此目标时最常用的启动参数写法。\n" +
+            "只输出一个 JSON 对象，不要输出 Markdown、代码块或解释性文字。JSON 字段:\n" +
+            "- argsTemplate: 参数模板字符串，用 {path} 占位符表示目标位置；应用直接接收目标本身时给 {path}\n" +
+            "- note: 一句简短中文说明（30 字内），说明参数会把目标以什么方式传给应用\n" +
+            "- error: 无法判断时的简短中文原因；成功留空\n" +
+            "只给一个最常用的推荐，不要罗列其他参数形式。";
+
+        public sealed class AiLaunchArgsResult
+        {
+            public bool Ok;
+            public string ArgsTemplate = "";
+            public string Note = "";
+            public string Model = "";
+            public string Error = "";
+            public bool RequestFailed;
+        }
+
+        private static readonly Dictionary<string, AiLaunchArgsResult> LaunchArgsCache =
+            new Dictionary<string, AiLaunchArgsResult>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object LaunchArgsCacheGate = new object();
+
+        public static Task<AiLaunchArgsResult> SuggestLaunchArgsAsync(string appName, string exePath, string pathKind)
+        {
+            return Task.Run(delegate { return SuggestLaunchArgs(appName, exePath, pathKind); });
+        }
+
+        public static AiLaunchArgsResult SuggestLaunchArgs(string appName, string exePath, string pathKind)
+        {
+            var cacheKey = (exePath ?? "").Trim().Trim('"');
+            if (cacheKey.Length == 0) return new AiLaunchArgsResult { Error = "未设置应用" };
+            lock (LaunchArgsCacheGate)
+            {
+                AiLaunchArgsResult cached;
+                if (LaunchArgsCache.TryGetValue(cacheKey, out cached)) return cached;
+            }
+
+            var d = Dir(null);
+            var status = Status(d);
+            if (!status.Available) return new AiLaunchArgsResult { Error = status.Reason };
+
+            var cfg = LoadConfig(d);
+            var prompt = "应用名：" + (appName ?? "(未知)") + "\n可执行文件：" + cacheKey + "\n目标类型：" + (pathKind ?? "文件夹");
+            AiLaunchArgsResult parsed;
+            try
+            {
+                var payload = new Dictionary<string, object>
+                {
+                    {
+                        "messages", new object[]
+                        {
+                            new Dictionary<string, object> { { "role", "system" }, { "content", LaunchArgsPrompt } },
+                            new Dictionary<string, object> { { "role", "user" }, { "content", prompt } },
+                        }
+                    },
+                    { "temperature", 0 },
+                };
+                if (cfg.Model.Length > 0) payload["model"] = cfg.Model;
+                if (cfg.MaxTokens.HasValue) payload["max_tokens"] = cfg.MaxTokens.Value;
+
+                var raw = Request(cfg, cfg.BaseUrl, "POST", Serialize(payload), LaunchArgsTimeoutMs);
+                parsed = ParseLaunchArgsResponse(raw);
+            }
+            catch (WebException wex)
+            {
+                return new AiLaunchArgsResult { Error = RequestErrorText(wex, LaunchArgsTimeoutMs), RequestFailed = true };
+            }
+            catch (Exception ex)
+            {
+                return new AiLaunchArgsResult { Error = ex.Message, RequestFailed = true };
+            }
+
+            if (parsed.Error.Length > 0 || parsed.ArgsTemplate.Length == 0)
+            {
+                parsed.Error = parsed.Error.Length > 0 ? parsed.Error : "AI 未能给出建议";
+                return parsed;
+            }
+            parsed.Ok = true;
+            parsed.Model = cfg.Model;
+            lock (LaunchArgsCacheGate) { LaunchArgsCache[cacheKey] = parsed; }
+            return parsed;
+        }
+
+        /// <summary>启动参数响应解析（离线可测）：content JSON → {argsTemplate, note} / error。</summary>
+        public static AiLaunchArgsResult ParseLaunchArgsResponse(string raw)
+        {
+            var body = ParseJsonDict(raw);
+            if (body == null) return new AiLaunchArgsResult { Error = "AI 返回不是 JSON" };
+
+            var detail = ErrorText(body);
+            if (detail.Length > 0) return new AiLaunchArgsResult { Error = detail };
+
+            var choices = AsArray(Get(body, "choices"));
+            var choice = choices != null && choices.Length > 0 ? AsDict(choices[0]) : null;
+            var message = choice != null ? AsDict(Get(choice, "message")) : null;
+            var content = message != null ? Str(Get(message, "content")) : "";
+            if (content.Trim().Length == 0) return new AiLaunchArgsResult { Error = "AI 返回内容为空" };
+
+            var parsed = ParseJsonDict(StripCodeFence(content, JsonFencePattern)) ?? ParseJsonDict(ExtractJsonObject(content));
+            if (parsed == null) return new AiLaunchArgsResult { Error = "AI 返回格式无效" };
+
+            var template = Str(Get(parsed, "argsTemplate")).Trim();
+            var reason = Str(Get(parsed, "error")).Trim();
+            if (reason.Length > 0) return new AiLaunchArgsResult { Error = reason };
+            if (template.Length == 0) return new AiLaunchArgsResult { Error = "AI 未返回参数模板" };
+            return new AiLaunchArgsResult { ArgsTemplate = template, Note = Str(Get(parsed, "note")).Trim() };
+        }
+
         // ---- 代码命名（v1 tools/code-naming 语义，M4 AI 批第四个消费者）----
 
         private const int NamingTimeoutMs = 60000; // 与 OCR / 翻译同口径

@@ -81,6 +81,8 @@ namespace PyTools
             base.OnStartup(e);
             var args = new System.Collections.Generic.List<string>(e.Args);
             var debug = args.Contains("--debug");
+            var bench = args.Contains("--bench");
+            if (bench) PyTools.Core.SingleInstance.Suffix = ".Bench"; // 诊断实例：不与正式实例抢互斥体
             foreach (var arg in args)
             {
                 if (arg.StartsWith("--query=", StringComparison.Ordinal))
@@ -136,6 +138,7 @@ namespace PyTools
             try
             {
                 _config = AppConfig.Load(Path.Combine(AppDirectory, "config.json"));
+                ReloadWorkflows(); // 工作流清单缓存（搜索入口用；设置关闭后再重载）
                 ApplyTheme();
                 _uiContext = SynchronizationContext.Current;
 
@@ -154,7 +157,9 @@ namespace PyTools
                     _index.RescanAsync();
                 };
                 _tray.ExitRequested += ExitApplication;
-                _tray.SettingsRequested += OpenSettings;
+                _tray.SettingsRequested += () => OpenSettings(); // 委托订阅：可选参数方法组不兼容 Action
+                // 工作流后台执行完成/失败：点托盘气泡唤回运行窗（2026-11-25）
+                _tray.BubbleClicked += WorkflowRunWindow.RevealBackgrounded;
 
                 _window = _config.LiteMode ? (SummonWindowBase)new SummonOpaqueWindow() : new SummonWindow();
                 _window.Width = _config.BoundsWidth; // 高度交给 SizeToContent（空态仅搜索框）
@@ -171,6 +176,7 @@ namespace PyTools
                 _view.Index = _index;
                 _view.PageStep = _config.PageStep;
                 _view.Config = _config; // 网页搜索开关/引擎表：实时读，设置改动即时生效
+                _view.WorkflowProvider = GetWorkflows; // 工作流清单（缓存，设置关闭后重载）
                 _view.LaunchRequested += OnLaunchRequested;
                 _view.ActionRequested += OnActionRequested;
 
@@ -344,7 +350,7 @@ namespace PyTools
                             if (_diffWindow != null) _diffWindow.DebugPreload(_debugDiffLeft, _debugDiffRight);
                         });
                     }
-                    else if (args.Contains("--settings")) OpenSettings(); // 调试/自验开关：启动即开设置窗口
+                    else if (args.Contains("--settings")) OpenSettings(ArgValue(args, "--settings-page=")); // 调试/自验开关：启动即开设置窗口（可选 --settings-page=<tag> 直达分类页）
                     else if (args.Contains("--ocr"))
                     {
                         // --ocr-image=<路径> 预载图片；--ocr-demo 直接填一段示例结果并进缩略态（截图自验用）
@@ -353,6 +359,14 @@ namespace PyTools
                             if (_ocrWindow != null)
                                 _ocrWindow.DebugPreload(_debugOcrImage, args.Contains("--ocr-demo") ? OcrDemoText : null);
                         });
+                    }
+                    else if (bench)
+                    {
+                        // 主搜索键入基准（2026-11-30）：呼出后自动模拟逐键输入，报告落 exe 旁 bench-report.txt 后退出
+                        Views.Bench.Enabled = true;
+                        ShowSummon();
+                        Views.Bench.Run((SummonView)_view, "2.2.0",
+                            Path.Combine(AppDirectory, "bench-report.txt"), Shutdown);
                     }
                     else ShowSummon();
                     if (_debugQuery != null)
@@ -375,7 +389,7 @@ namespace PyTools
                 }
                 else if (args.Contains("--settings"))
                 {
-                    OpenSettings(); // 调试/自验开关：启动即开设置窗口
+                    OpenSettings(ArgValue(args, "--settings-page=")); // 调试/自验开关：启动即开设置窗口（可选 --settings-page=<tag> 直达分类页）
                 }
             }
             catch (Exception ex)
@@ -725,11 +739,17 @@ namespace PyTools
                 EnsureOnScreen();
                 _window.Show();
                 _window.Activate();
+                // 冷呼出同步聚焦：Window.Show() 同步完成 Loaded，此刻焦点立即可设。
+                // 原先统一 BeginInvoke(Loaded) 延迟一拍，呼出后立刻打字的首字符落在焦点间隙被吃
+                // （2026-11-27 用户反馈「连续输入吃掉第一个字符」）。
+                _window.FocusSearch();
             }
-            // 焦点交给内容视图搜索框。必须延迟到 Loaded 优先级：窗口可见中切换 Content 时，
-            // 新视图的 Loaded 在下一拍才触发，同步调用 Focus() 会因 IsLoaded=false 静默失败
-            // （首呼出路径 Window.Show() 同步完成 Loaded，所以该问题只在视图间切换时暴露）。
-            Dispatcher.BeginInvoke(new Action(delegate { _window.FocusSearch(); }), System.Windows.Threading.DispatcherPriority.Loaded);
+            else
+            {
+                // 焦点交给内容视图搜索框。必须延迟到 Loaded 优先级：窗口可见中切换 Content 时，
+                // 新视图的 Loaded 在下一拍才触发，同步调用 Focus() 会因 IsLoaded=false 静默失败
+                Dispatcher.BeginInvoke(new Action(delegate { _window.FocusSearch(); }), System.Windows.Threading.DispatcherPriority.Loaded);
+            }
 
             if (!alreadyVisible)
             {
@@ -1353,6 +1373,17 @@ namespace PyTools
                     _view.EnterToolListMode(); // 工具列表模式（2026-11-06，v1 tools 命令同款）
                     return;
                 }
+                if (string.Equals(entry.CommandId, "workflow-run", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 工作流一键运行（2026-11-25）：收起呼出窗、弹独立置顶运行窗；
+                    // 同名运行实例已存在时只激活旧窗（WorkflowRunWindow.Open 内部处理）
+                    var def = FindWorkflow(entry.CommandArg);
+                    if (def == null) { _view.ShowToast("找不到工作流：" + entry.CommandArg); return; }
+                    Logger.Info("workflow run " + def.Name);
+                    HideSummon();
+                    WorkflowRunWindow.Open(def, AppDirectory, _tray);
+                    return;
+                }
                 if (string.Equals(entry.CommandId, "vsc", StringComparison.OrdinalIgnoreCase)) ShowVsc();
                 else if (string.Equals(entry.CommandId, "clipboard", StringComparison.OrdinalIgnoreCase)) ShowClipboard(fromLauncher: true);
                 else if (string.Equals(entry.CommandId, "format", StringComparison.OrdinalIgnoreCase)) ShowFormat();
@@ -1364,6 +1395,14 @@ namespace PyTools
                 else if (string.Equals(entry.CommandId, "diff", StringComparison.OrdinalIgnoreCase)) ShowDiff();
                 else if (string.Equals(entry.CommandId, "ocr", StringComparison.OrdinalIgnoreCase)) ShowOcr();
                 else if (string.Equals(entry.CommandId, "format-clipboard", StringComparison.OrdinalIgnoreCase)) RunFormatClipboardAction();
+                else                 if (string.Equals(entry.CommandId, "workflow", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 工作流管理入口（2026-11-25）：收起呼出窗，直达设置的「工作流」页，免去先开设置再点导航。
+                    // 必须走 afterHide：壳是 Topmost 前台，提前 Show 设置窗会被壳的隐藏压到后面（2026-11-27 用户反馈「设置窗跳到底层」，
+                    // 同 diff 实测坑）；restoreFocus=false 焦点转交给设置窗，不把呼出前窗口抢回前台（否则设置窗又被压后）。
+                    // afterHide 后前台已转移，OpenSettings 内部用一拍 Topmost 兜底强制露出（见 ForceFrontOnce）。
+                    HideSummon(false, () => OpenSettings("workflow"));
+                }
                 return;
             }
 
@@ -1478,6 +1517,17 @@ namespace PyTools
 
         // ---- 静默添加（M2b，L9）----
 
+        /// <summary>提取 --xxx=&lt;值&gt; 形式的参数值（不存在该前缀返回 null）。</summary>
+        private static string ArgValue(System.Collections.Generic.List<string> args, string prefix)
+        {
+            foreach (var arg in args)
+            {
+                if (!arg.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                return arg.Substring(prefix.Length).Trim('"', ' ');
+            }
+            return null;
+        }
+
         /// <summary>提取 --add-app= 自包含 token（空串 = 带参但值无效，null = 未带参）。</summary>
         private static string ExtractAddAppArg(System.Collections.Generic.List<string> args)
         {
@@ -1535,16 +1585,62 @@ namespace PyTools
 
         private SettingsWindow _settingsWindow;
 
-        private void OpenSettings()
+        /// <summary>打开设置窗；page 非空时直达对应分类页（工作流搜索入口用）。</summary>
+        private void OpenSettings(string page = null)
         {
             if (_settingsWindow != null)
             {
+                if (page != null) _settingsWindow.NavigateTo(page); // 已开着：切到目标页再激活
                 _settingsWindow.Activate();
+                ForceFrontOnce(_settingsWindow);
                 return;
             }
-            _settingsWindow = new SettingsWindow(_config, _index, ApplyHotkey, ApplyClipboardHotkey, ResetSummonPosition);
-            _settingsWindow.Closed += (sender, eventArgs) => _settingsWindow = null;
+            _settingsWindow = new SettingsWindow(_config, _index, ApplyHotkey, ApplyClipboardHotkey, ResetSummonPosition, page);
+            _settingsWindow.Closed += (sender, eventArgs) =>
+            {
+                _settingsWindow = null;
+                ReloadWorkflows(); // 工作流编辑器改动即时落盘：关窗后重载搜索清单缓存
+            };
             _settingsWindow.Show();
+            _settingsWindow.Activate();
+            ForceFrontOnce(_settingsWindow);
+        }
+
+        /// <summary>
+        /// 一拍置顶兜底：afterHide 路径开窗时壳已 Hide、前台已被系统转移给呼出前的窗口，
+        /// 本进程不再持有前台权限，Activate() 会被系统静默拒绝（只闪任务栏）→ 窗口落后台
+        /// （2026-11-27 用户真机实测「workflow 回车设置窗跳到底层」；探针 PostMessage 注入输入
+        /// 掩盖了此竞态，探针环境验证通过但真机仍复现）。短暂 Topmost 强制露出，下一拍取消，
+        /// 不常驻置顶（运行窗常驻置顶是独立设计，设置窗不能照抄）。
+        /// </summary>
+        private void ForceFrontOnce(Window window)
+        {
+            window.Topmost = true;
+            Dispatcher.BeginInvoke(new Action(() => window.Topmost = false),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+
+        // ---- 工作流清单缓存（2026-11-25）----
+
+        private List<WorkflowDef> _workflows = new List<WorkflowDef>();
+
+        private List<WorkflowDef> GetWorkflows()
+        {
+            return _workflows;
+        }
+
+        /// <summary>从 workflows.json 重载清单缓存（启动 / 设置窗口关闭后调用）。</summary>
+        private void ReloadWorkflows()
+        {
+            try { _workflows = WorkflowStore.Load(WorkflowStore.DefaultPath(AppDirectory)); }
+            catch (Exception ex) { Logger.Error("load workflows failed: " + ex.Message); _workflows = new List<WorkflowDef>(); }
+        }
+
+        private WorkflowDef FindWorkflow(string name)
+        {
+            foreach (var def in _workflows)
+                if (string.Equals(def.Name, name, StringComparison.OrdinalIgnoreCase)) return def;
+            return null;
         }
 
         /// <summary>热键重录（设置窗口调用）：null = 成功，否则错误文案。失败回滚原热键。</summary>

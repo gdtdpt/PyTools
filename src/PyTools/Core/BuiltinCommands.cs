@@ -136,6 +136,15 @@ namespace PyTools.Core
                 Subtitle = "自动识别 JSON/XML，格式化并写回",
                 Aliases = new[] { "format", "格式化" },
                 IconKey = "Icon.FormatClipboard"
+            },
+            new BuiltinCommand
+            {
+                Id = "workflow",
+                Kind = "view",
+                Title = "工作流管理",
+                Subtitle = "编辑工作流与启用搜索条目（直达设置「工作流」页）",
+                Aliases = new[] { "workflow", "工作流" },
+                IconKey = "Icon.Workflow"
             }
         };
 

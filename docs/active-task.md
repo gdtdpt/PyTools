@@ -2,8 +2,53 @@
 
 > **仓库剥离说明（2026-11-06）**：本仓库由旧仓库 `pytools` 的 `v2/` 子目录经 `git subtree split` 剥离而来，26 个提交历史连续（作者已统一重写为 gdtdpt）。文中提及的 `40afd24` 等提交号在剥离重写后已变化（旧号仅作历史索引）；提及 `v2/...` 的路径一律对应本仓库根。
 
-状态：**数字键语义修正，2.1.1-dev1 待真机验收（2026-11-24）**——裸数字输字 + Ctrl+数字仅选中（恢复 v1 语义，详见下方定稿节）。上一任务：2.1.0 已发布（2026-11-19，网页搜索）。
-更新时间：2026-11-24
+状态：**工作流功能 2.2.0-dev3 待真机验收（2026-11-25）**——dev1/dev2 反馈已迭代：①工作流条目副标题为节点构成摘要（`WorkflowCatalog.Summarize`，如「应用 1 · CMD 1 · 文件夹/网址 1 · 共 3 步」）；②内置 `workflow` 命令回车直达设置「工作流」页（`SettingsWindow(initialPage)` + `NavigateTo(tag)`）；③「路径」类型文案改「文件夹/网址」（徽章/摘要/编辑表单字段统一，避免与执行路径混淆）；④应用选择重构为自绘可筛选选择框（2026-11-25 二轮反馈：两件套「下拉+下方筛选框」先输入后开下拉的操作别扭，用户提议自实现 select filter）——单输入框+实时过滤浮层：输入即过滤（名称/路径/拼音首字母包含匹配）、点右侧箭头展开全部、↓↑ 选择/Enter 确认/Esc 恢复已选文本、未提交关闭回滚文本；浮层行复用 ComboBoxItem 样式（名称+灰色路径），「浏览其他程序…」始终兜底。五轮反馈（2026-11-27）：主搜索 workflow 回车后设置窗「有时候跳到底层」——workflow 分支错误时序 HideSummon();OpenSettings()（壳 Topmost 前台未隐藏就 Show 设置窗，随即被壳的隐藏/焦点恢复压后，同 HideSummon 注释记载的 diff 实测坑）→ 改 HideSummon(false, () => OpenSettings("workflow"))（restoreFocus=false 焦点转交设置窗 + afterHide 等壳真正隐藏再开窗），OpenSettings 新开窗路径补 Show()+Activate()。探针端到端验证（消息通道零全局输入）：PostMessage WM_HOTKEY→呼出壳→WM_CHAR 输 workflow→回车→设置窗直达工作流页且浮在所有正常窗口之上。浮层整体不可交互（点行/↑↓/Enter 全死）→ 两处类处理器 Handled 拦截：①行点击改 PreviewMouseLeftButtonUp（ListBoxItem 按下捕获鼠标、抬起把 MouseLeftButtonUp 标 Handled，普通 += 收不到）②键改 box.PreviewKeyDown（TextBoxBase 类处理 ↑↓ 标 Handled）；顺带修 MoveHighlight 会把高亮移到「结果过多」禁用行（HighlightAt/MoveHighlight/SelectedChoice 跳过 !IsEnabled）。探针三帧实测：jsb 过滤高亮行0 → Down 高亮移到浏览兜底 → Enter 提交弹出文件对话框；点击行选中链路另验（浮层关/框显记事本/步骤行显 notepad.exe/参数预填 {path}/提示应用已设置）。三轮反馈：占位提示被光标压字（同 dev2 五处同款坑，占位起点只右移了 1 DIP）→ 占位对齐终版方案（2026-11-27，用户约定推翻「隐藏光标」方案）：光标恢复常驻（用户明确：空文本也必须有光标提示可输入），占位起点改为运行时测量——box.GetRectFromCharacterIndex(0).X + 3.5 DIP（光标宽 ≈1 + 间隔 2.5 DIP，200% DPI 下即 5px，用户约定「光标与占位间隔 5px 左右」）。根因：模板 Border + PART_ContentHost Margin(Padding) 与 TextBox 内部 padding 叠加后，实际文本起点比 border+padding 更靠右 ~8.5 DIP 且不随 padding 线性变化（margin 3/9/11/13 DIP 四次硬编码全翻车的真正原因），无法静态推算，只能运行时测量。探针实测：光标 x=572-573 闪烁可见、占位墨迹 x=581 起、间隙 ~7px、无重叠。另外 MakeLabelRow 标签列 64→88 DIP（「文件夹或网址」六字显示不全）。卡顿修复：①拼音变体 BuildAppChoices 一次性预缓存（AppChoice.PinyinVariants，原逐键全量 Expand）②浮层渲染上限 50 条+溢出提示行 ③PopupAnimation Fade→None。selftest 120 全过。MakeAppCombo 重写（SettingsWindow.xaml.cs）+ MakeAppChoiceRow 新增；ComboBox 两件套弃用。定稿与实现落点见下方定稿节。上一任务：2.1.1 已发布（2026-11-25，数字键语义修正）。
+更新时间：2026-11-25
+
+## 工作流（2026-11-25 设计定稿，用户逐项确认 + 原型图确认）
+
+**定位**：启动器+常用工具集的自然延伸——「一键按序启动一组工具/服务」。第一期做**线性步骤序列执行器**，不做节点图编辑器（无分支/并行/条件）。
+
+**数据模型**：工作流 = 有序步骤数组；每步带「延时 delaySeconds」（本步点火后等 N 秒再执行下一步）。**延时是步骤属性，不是独立等待节点**（语义 = 等服务起来）。存储独立 `workflows.json`（exe 同目录，与 custom-apps.json 同模式，不经 config.json）。开关 `v2.workflowEnabled`（默认关，关时不显示不触发）。
+
+**三种步骤类型**（引擎原语统一为「启动进程 exe+参数+工作目录」，CMD 是唯一特化封装）：
+1. **打开应用** `{type:"app", exe, argsTemplate, openPath, delaySeconds}`：应用下拉（已登记应用+浏览 exe/lnk）+「打开路径」+「启动参数」模板。
+   - 参数模板支持 `{path}` 占位符；替换时路径含空格自动加引号；模板不含 `{path}` = 不传路径；`{path}` 可出现多次全部替换。
+   - **内置参数档案**（按 exe 文件名不分大小写匹配，自动预填模板）：`code.exe`→`{path}`；`git-bash.exe`→`--cd={path}`；`chrome.exe`/`msedge.exe`/`firefox.exe`→`{path}`；`explorer.exe`→`{path}`；未知→`{path}`（默认追加）。.lnk 登记的以 lnk 自带 Arguments 为基础（无 `{path}` 占位则追加到末尾）。
+   - **档案说明文案**：已知档案显示一句作用说明（如 git-bash：「Git Bash 将在「打开路径」目录启动」）；未知应用参数模板折叠进「高级」。
+   - **AI 单推荐**（`v2.ai*` 配置可用才显示按钮）：「问 AI 该如何启动」→ `AiClient.SuggestLaunchArgs` → 单推荐 JSON `{argsTemplate, note}`，UI 三态（转圈/填充+说明/toast 失败回退手动）。AI 只给一个推荐不给参数列表；结果按 exe 缓存；永不覆盖用户手动改过的值。
+   - WorkingDirectory = 打开路径（文件夹=本身，文件=父目录）；路径空则留空。
+2. **运行 CMD 命令** `{type:"cmd", dir, command, delaySeconds}`：新开 CMD 窗口 `cmd.exe /d /k <command>`，WorkingDirectory=项目目录。复用 TerminalLauncher 风格；Git Bash 拉起直接复用 `TerminalLauncher.OpenGitBash`（含 CHERE_INVOKING 踩坑处理）。
+3. **打开文件夹 / 网址** `{type:"path", target, delaySeconds}`：文件夹→explorer；http(s)→默认浏览器。
+
+**触发**：搜索框输入匹配工作流名（含拼音首字母）→ 列表出现工作流条目（徽章区分），回车 = 收起呼出窗 + 弹独立运行窗。
+
+**运行窗 `WorkflowRunWindow`**（独立窗壳，不复用呼出壳——呼出窗失焦即隐与持续显示冲突）：
+- 置顶（Topmost）、可拖拽、**失焦不隐藏**；尺寸固定宽、高度随步骤数。
+- 步骤状态卡片：✓已完成（绿）/ 运行中（转圈+「N s 后执行下一步」倒计时）/ 等待（虚线半透明）/ 失败（红）/ 未执行（虚线可点）。
+- 底部进度条 + 「步骤 X / Y」+ 倒计时；自动运行期间节点不可点击。
+- **失败**：流程中止、窗口保留、红色横幅报原因。点击失败节点 = 重试本步（成功后恢复自动执行后续）；点击未执行节点 = 单步点火该步后停下（该步延时对下一步不生效，等手动）。Esc 或点击「关闭」均可退。
+- **完成**：暂留 5s 显示「流程已完成」+ 全绿清单后自动关闭；后台执行模式下完成改托盘气泡。
+- **运行中点 ✕**：MessageBox 确认「收起并后台执行」/「中止流程」。收起后引擎继续跑，完成/失败时托盘气泡报告，**点击气泡重新弹出运行窗**。
+- 重复运行同一工作流：已有该工作流的运行窗则激活置顶，不重复起流程（一期简化；不同工作流可并行，各自一个窗）。
+
+**编辑器（设置窗新增「工作流」页）**：工作流列表（名称/步数/编辑展开/删除 MessageBox 确认）+「＋ 新增工作流」空行 placeholder 引导；展开后步骤行内编辑（每行类型徽章+一句话摘要+延时+删除 ✕）+「＋ 添加步骤」弹 3 张类型卡片→类型专属表单；行点击可重新展开表单。交互完全复用搜索引擎页模式（行内编辑失焦提交、placeholder 引导、删除确认、`ItemContainerStyle` Stretch、Margin 非 Padding 的水平间距约定）。应用下拉数据源 = AppIndex+CustomApps 已登记应用（去重）+「浏览其他程序…」。
+
+**实现落点（2026-11-25 已完成，selftest 120 全过）**：
+
+- `Core/Workflow.cs`（新增）：`WorkflowStepType`（app/cmd/path）+ `WorkflowStep`（含 `Summary()` 一句话摘要）+ `WorkflowDef.IsValid()`（名称非空且至少一个可执行步骤）+ `WorkflowStore`（workflows.json 往返；**JSON 数组随 `Deserialize<object>` 可能是 `object[]` 而非 `ArrayList`，`AsList` 双兼容**）+ `WorkflowArgs`（档案预填/`BuildArgs` 模板替换含空格加引号/`WorkingDirFor` 推断）+ `WorkflowEngine`（DispatcherTimer 倒计时；失败中止；RetryStep 只认 Failed 节点防误触发；StepSingle 点火后停）+ `WorkflowRunner`（同名实例登记，防重复起流程）+ `WorkflowCatalog`（名称/拼音首字母匹配 + BuildEntries）。
+- `Core/AiClient.cs`：`SuggestLaunchArgs(Async)`（单推荐 JSON `{argsTemplate, note}`，temperature 0，按 exe 内存缓存，ParseLaunchArgsResponse 离线可测）。
+- `Views/WorkflowRunWindow.xaml/.cs`（新增）：独立置顶窗（Topmost + 失焦不隐 + DragMove）；步骤卡片按状态着色；失败横幅可点重试/单步；完成暂留 5s 自动关；运行中关闭 MessageBox Yes=收起后台 / No=中止；后台完成托盘气泡。**行 VM 绑定成员必须是属性，字段绑定静默失效（探针实测徽章/摘要全空白）**。
+- `Windows/SettingsWindow`：新增「工作流」导航页——开关 + 工作流列表（删除确认）+ 新增 + 编辑区（名称唯一性校验/步骤列表/添加步骤 Popup 三卡片/类型专属表单代码构建：应用下拉（AppIndex+CustomApps 去重+浏览 lnk 解析）/打开路径 FolderBrowser/参数模板/说明行/AI 按钮）。**AI 按钮 `OnAskAiLaunchArgs` 同步表单走 `_argsTemplateBox` 字段引用**。
+- `Views/SummonView`：`WorkflowProvider` 注入；RefreshResults 内置条目后、应用前插入工作流条目。
+- `App.xaml.cs`：`_workflows` 缓存（启动加载、设置窗关闭重载）；`workflow-run` 分支 → HideSummon + `WorkflowRunWindow.Open`；`_tray.BubbleClicked += RevealBackgrounded`。
+- `Tray/TrayController`：新增 `BubbleClicked` 事件（BalloonTipClicked）。
+- `Themes/Icons.xaml`：`Icon.Workflow`（三连箭头）。
+- `SelfTest`：+9 项（存储往返/有效判定/档案预填/模板构建/WorkingDir 推断/匹配条目/引擎失败路径+登记/空命令+Abort/开关往返），累计 **120 全过**。引擎测试只走校验失败路径（rooted 不存在 exe、空命令），绝不真启动进程。
+
+**UI 探针验证（2026-11-25，.Probe 锁名 + 截图闭环）**：设置页工作流列表/编辑区/步骤表单（应用/打开路径/启动参数/说明）渲染正确；呼出窗预填「测试流程」出现「运行工作流」条目（三连箭头图标）；回车后运行窗失败态完整（红横幅 + ✕/○ 状态 + 点击提示 + 进度条）。**探针进程必须用 run_in_background + 长 Sleep 保活**（前台命令结束连带杀子进程，两个探针因此早夭各重来一次）。
+
+**验收清单**（真机）：①开关关时搜索框无工作流条目；②建「前端开发环境」4 步工作流，回车一键跑通（Git Bash→框架服务 30s→业务服务→VS Code）；③倒计时/状态流转/进度条正确；④手动把 cmd 目录改错→失败中止→改对→点失败节点重试→恢复自动跑完；⑤点未执行节点单步后停住；⑥运行中 ✕→收起后台→完成托盘气泡→点气泡唤回；⑦运行中 ✕→中止流程→窗关；⑧AI 按钮：有 AI 配置时给出正确模板；⑨删除确认/新增 placeholder/参数模板引号（含空格路径）。
 
 ## 网页搜索（2026-11-19 设计定稿，用户逐条确认）
 

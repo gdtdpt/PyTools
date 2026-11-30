@@ -117,6 +117,10 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="Views\WorkflowRunWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
     <Page Include="Windows\SummonWindow.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -167,6 +171,7 @@
     <Compile Include="Core\OcrImage.cs" />
     <Compile Include="Core\TextFileLoader.cs" />
     <Compile Include="Core\WebSearch.cs" />
+    <Compile Include="Core\Workflow.cs" />
     <Compile Include="Native\NativeMethods.cs" />
     <Compile Include="Native\HotkeyParser.cs" />
     <Compile Include="Native\Foreground.cs" />
@@ -227,6 +232,10 @@
     </Compile>
     <Compile Include="Views\OcrWindow.xaml.cs">
       <DependentUpon>OcrWindow.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Views\WorkflowRunWindow.xaml.cs">
+      <DependentUpon>WorkflowRunWindow.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Views\DiffTextBlock.cs" />
