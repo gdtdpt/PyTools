@@ -980,3 +980,18 @@ v1 缺陷（2026-11-04 实测）闭环：Electron `setLoginItemSettings` 的 Run
 - 放弃 v2 期间的「裸数字一键直启」——未约定的临时行为，实测弊大于利（本次反馈即其翻车现场）。
 
 **验证方式**：① `--debug --query=cmd` 后输入 `123` 应进输入框而非选行；② Ctrl+2 仅高亮第 2 条、回车才启动；③ 无结果时数字进框；④ 三视图逐一探针截图；⑤ selftest 全过。
+
+## 工作流 CMD 管理员步骤工作目录丢失（2026-11-30，编码完成，待真机验收）
+
+**现象**：勾了「以管理员身份运行」的 CMD 步骤启动后，cmd 提示符不在 `step.Dir` 指定的目录，命令也在错误目录执行；普通（非提权）步骤正常。
+
+**根因**：`WorkflowEngine.Launch` 用 `ProcessStartInfo { UseShellExecute=true, Verb="runas", WorkingDirectory=step.Dir }`。ShellExecuteEx 走 `runas` verb 时经 AppInfo 服务提权，`lpDirectory`（即 WorkingDirectory）不会传给提权后的进程，新进程 CWD 落到 `C:\Windows\System32`；非提权路径 ShellExecute 正常传递，故只有管理员步骤翻车。
+
+**方案（待用户确认后编码）**：目录不再只靠 WorkingDirectory 承载，改为在 cmd 命令行里显式切换：
+- `Arguments = "/d /k cd /d \"" + step.Dir + "\" & " + step.Command.Trim()`
+- 保留 `WorkingDirectory = step.Dir`（非提权路径仍生效；提权路径被忽略但无害）
+- 目录用引号包裹以处理空格；用 `&` 连接（目录启动前已做 `Directory.Exists` 校验）
+
+**验证方式**：①管理员步骤命令 `cd` 输出应为 `step.Dir`；②含空格目录（如 `C:\Program Files\...`）正常；③普通步骤回归；④UAC 点「否」仍走失败重试；⑤selftest 加一条参数构造断言。
+
+**进度**：已按方案编码（`WorkflowArgs.BuildCmdArguments` + Launch 调用 + selftest 断言），版本进位 `2.2.3-dev1`，构建 OK（592KB），selftest 124 全过，`dist/PyTools-2.2.3-dev1-win64.zip` 已打。真实 cmd 探针验证 `cd /d <dir> & cd` 输出指定目录。未提交，等真机验收（重点：UAC 提权后目录是否正确）。

@@ -283,6 +283,19 @@ namespace PyTools.Core
             catch { return ""; }
         }
 
+        /// <summary>
+        /// CMD 步骤启动参数：显式 cd /d 到项目目录后再执行用户命令。
+        /// ShellExecuteEx 走 runas verb 提权时不传递 lpDirectory（新进程落在 System32），
+        /// 目录必须在 cmd 命令行里自携，不能只靠 ProcessStartInfo.WorkingDirectory。
+        /// </summary>
+        public static string BuildCmdArguments(string dir, string command)
+        {
+            var d = (dir ?? "").Trim();
+            var c = (command ?? "").Trim();
+            // 引号包裹兼容空格路径；目录末尾反斜杠保留（C:\ 根不能被截断）
+            return "/d /k cd /d \"" + d + "\" & " + c;
+        }
+
         private static Preset FindPreset(string exePath)
         {
             var name = ExeFileName(exePath);
@@ -514,7 +527,7 @@ namespace PyTools.Core
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = "cmd.exe",
-                        Arguments = "/d /k " + step.Command.Trim(),
+                        Arguments = WorkflowArgs.BuildCmdArguments(step.Dir, step.Command),
                         WorkingDirectory = step.Dir,
                         UseShellExecute = true,
                         // 管理员步骤（2026-11-30）：runas 触发 UAC；Verb 仅在 UseShellExecute=true 下生效。

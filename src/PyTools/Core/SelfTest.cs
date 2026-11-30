@@ -1972,6 +1972,17 @@ namespace PyTools.Core
                 return null;
             }));
 
+            results.Add(Test("工作流：CMD 参数显式 cd 到工作目录（提权路径目录不丢）", () =>
+            {
+                var normal = WorkflowArgs.BuildCmdArguments("C:\\proj", "npm run dev");
+                if (normal != "/d /k cd /d \"C:\\proj\" & npm run dev") return "普通目录参数不符: " + normal;
+                var spaced = WorkflowArgs.BuildCmdArguments("C:\\Program Files\\My App", "dir");
+                if (spaced != "/d /k cd /d \"C:\\Program Files\\My App\" & dir") return "含空格目录参数不符: " + spaced;
+                var root = WorkflowArgs.BuildCmdArguments("C:\\", "cd");
+                if (root != "/d /k cd /d \"C:\\\" & cd") return "根目录反斜杠被截断: " + root;
+                return null;
+            }));
+
             results.Add(Test("工作流：参数档案预填（code/git-bash/chrome 命中 / 未知默认 / lnk 参数叠加）", () =>
             {
                 if (WorkflowArgs.PresetTemplate("C:\\x\\CODE.EXE", null) != "{path}") return "code.exe 应命中 {path}（不分大小写）";
