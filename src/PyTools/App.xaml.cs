@@ -1448,6 +1448,19 @@ namespace PyTools
                 case "powershell":
                     FinishAction(OpenTerminal("powershell", TargetDirOf(entry)));
                     return;
+                case "run-admin":
+                {
+                    // 以管理员身份运行应用条目（cmd/powershell）：UAC 确认后新进程应留前台，
+                    // restoreFocus=false 不把呼出前窗口抢回（同网页打开路径）；取消则 toast 保持展开。
+                    var result = AppLauncher.Open(entry, _index.Roots, _index.Custom, elevated: true);
+                    if (result == null) HideSummon(restoreFocus: false);
+                    else
+                    {
+                        _view.ExitActionMode();
+                        if (!string.IsNullOrEmpty(result.Message)) _view.ShowToast(result.Message);
+                    }
+                    return;
+                }
                 case "remove-custom":
                     // v1 无手动移除出口（仅目标被删自动移除），本项补体验缺口（2026-10-30 用户确认）
                     if (_index.Custom.Remove(entry.Path))

@@ -624,6 +624,12 @@ namespace PyTools.Views
                 new ActionItem("cmd",            "在 CMD 打开目录",        "T"),
                 new ActionItem("powershell",     "在 PowerShell 打开目录", "S")
             };
+            // 管理员运行（2026-11-30）：仅 cmd.exe / powershell.exe 两个应用条目提供——
+            // 这两个是系统自带的常用提权终端，普通应用提权需求可后续按需扩展。
+            // 按解析后的真实 exe 名判定（lnk 展开 → TargetPath），避免快捷方式漏判。
+            // 位置紧跟「打开应用」：两个启动动作相邻，便于对比选择。
+            if (AppLauncher.IsElevatableTerminal(target))
+                items.Insert(1, new ActionItem("run-admin", "以管理员身份运行", "A"));
             // 第 8 项仅登记条目显示（v1 无手动移除出口，本项补体验缺口）
             if (target != null && target.IsCustom) items.Add(new ActionItem("remove-custom", "移除登记", "R"));
             return items;

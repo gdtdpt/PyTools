@@ -40,8 +40,9 @@ namespace PyTools.Core
             return false;
         }
 
-        /// <summary>启动条目。返回 null = 成功；否则 OpenResult（Ok/Message/RemovedDeadEntry）。</summary>
-        public static OpenResult Open(AppEntry entry, List<string> roots, CustomApps custom)
+        /// <summary>启动条目。返回 null = 成功；否则 OpenResult（Ok/Message/RemovedDeadEntry）。
+        /// elevated=true → ShellExecute runas 提权（cmd/powershell 的「以管理员身份运行」动作）。</summary>
+        public static OpenResult Open(AppEntry entry, List<string> roots, CustomApps custom, bool elevated = false)
         {
             if (entry == null) return new OpenResult { Ok = false, Message = "应用不在允许的应用目录内" };
             string target;
@@ -78,7 +79,8 @@ namespace PyTools.Core
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = target,
-                        UseShellExecute = true
+                        UseShellExecute = true,
+                        Verb = elevated ? "runas" : null // 提权只在 UseShellExecute=true 下生效
                     });
                     return null;
                 }
@@ -100,7 +102,8 @@ namespace PyTools.Core
                 {
                     FileName = spawnFile,
                     Arguments = JoinArgs(SplitArgs(rawArgs)),
-                    UseShellExecute = shellFallback,
+                    UseShellExecute = elevated || shellFallback, // runas 必须 UseShellExecute=true 才生效
+                    Verb = elevated ? "runas" : null,
                     WorkingDirectory = string.IsNullOrEmpty(entry.TargetDir) ? Path.GetDirectoryName(spawnFile) : entry.TargetDir,
                     CreateNoWindow = true
                 };
@@ -111,6 +114,21 @@ namespace PyTools.Core
             {
                 return new OpenResult { Ok = false, Message = SpawnErrorText(ex) };
             }
+        }
+
+        /// <summary>
+        /// 是否提供「以管理员身份运行」动作：仅 cmd.exe / powershell.exe 两个系统终端。
+        /// 按解析后的真实 exe 名判定（lnk 展开 → TargetPath），避免快捷方式漏判。
+        /// </summary>
+        public static bool IsElevatableTerminal(AppEntry entry)
+        {
+            if (entry == null || entry.IsCommand) return false;
+            var file = string.IsNullOrEmpty(entry.TargetPath) ? entry.Path : entry.TargetPath;
+            if (string.IsNullOrEmpty(file)) return false;
+            try { file = Path.GetFileName(file); }
+            catch { return false; }
+            return string.Equals(file, "cmd.exe", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(file, "powershell.exe", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -172,6 +190,8 @@ namespace PyTools.Core
         public static string SpawnErrorText(Exception error)
         {
             var win32 = error as Win32Exception;
+            if (win32 != null && win32.NativeErrorCode == 1223)
+                return "已取消提权（UAC 未确认）"; // ERROR_CANCELLED：用户在 UAC 点了「否」
             if (win32 != null && (win32.NativeErrorCode == 193 || win32.NativeErrorCode == 216))
             {
                 return "启动失败：" + win32.Message + "（文件可能不是有效的可执行程序）";

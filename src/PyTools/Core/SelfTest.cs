@@ -674,6 +674,21 @@ namespace PyTools.Core
                 return null;
             }));
 
+            results.Add(Test("管理员运行动作：仅 cmd/powershell 条目提供（lnk 展开目标判定）", () =>
+            {
+                var cmd = new AppEntry { Name = "cmd", Path = @"C:\Windows\System32\cmd.exe", TargetPath = @"C:\Windows\System32\cmd.exe" };
+                if (!AppLauncher.IsElevatableTerminal(cmd)) return "cmd.exe 应提供管理员运行";
+                var ps = new AppEntry { Name = "powershell", Path = @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" };
+                if (!AppLauncher.IsElevatableTerminal(ps)) return "powershell.exe 应提供管理员运行";
+                var lnk = new AppEntry { Name = "命令提示符", Path = @"C:\ProgramData\cmd.lnk", TargetPath = @"C:\Windows\System32\cmd.exe" };
+                if (!AppLauncher.IsElevatableTerminal(lnk)) return "lnk 展开到 cmd.exe 应提供管理员运行";
+                var notepad = new AppEntry { Name = "notepad", Path = @"C:\Windows\System32\notepad.exe" };
+                if (AppLauncher.IsElevatableTerminal(notepad)) return "普通应用不应提供管理员运行";
+                var command = new AppEntry { Name = "vsc", IsCommand = true, Path = @"C:\Windows\System32\cmd.exe" };
+                if (AppLauncher.IsElevatableTerminal(command)) return "内置命令条目不应提供管理员运行";
+                return null;
+            }));
+
             results.Add(Test("内置命令：vsc 别名精确/前缀命中，无关查询不误命中", () =>
             {
                 var exact = BuiltinCommands.Match("vsc");
