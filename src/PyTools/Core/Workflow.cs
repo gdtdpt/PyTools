@@ -28,6 +28,7 @@ namespace PyTools.Core
         // cmd
         public string Dir = "";
         public string Command = "";
+        public bool RunAsAdmin = false; // cmd 步骤以管理员身份启动（ShellExecute runas 触发 UAC；默认 false 兼容旧配置）
         // path
         public string Target = "";
         public int DelaySeconds = 0;
@@ -37,7 +38,7 @@ namespace PyTools.Core
             return new WorkflowStep
             {
                 Type = Type, Exe = Exe, ArgsTemplate = ArgsTemplate, OpenPath = OpenPath,
-                Dir = Dir, Command = Command, Target = Target, DelaySeconds = DelaySeconds
+                Dir = Dir, Command = Command, RunAsAdmin = RunAsAdmin, Target = Target, DelaySeconds = DelaySeconds
             };
         }
 
@@ -47,7 +48,7 @@ namespace PyTools.Core
             if (Type == WorkflowStepType.Cmd)
             {
                 var cmd = string.IsNullOrEmpty(Command) ? "(空命令)" : Command;
-                return "运行 CMD 命令 · " + cmd;
+                return "运行 CMD 命令" + (RunAsAdmin ? "（管理员）" : "") + " · " + cmd;
             }
             if (Type == WorkflowStepType.Path)
             {
@@ -147,6 +148,7 @@ namespace PyTools.Core
                             OpenPath = Str(Get(sd, "openPath")),
                             Dir = Str(Get(sd, "dir")),
                             Command = Str(Get(sd, "command")),
+                            RunAsAdmin = Bool(Get(sd, "runAsAdmin")),
                             Target = Str(Get(sd, "target")),
                         };
                         var delay = Get(sd, "delaySeconds");
@@ -180,7 +182,7 @@ namespace PyTools.Core
                     {
                         { "type", s.Type }, { "exe", s.Exe }, { "argsTemplate", s.ArgsTemplate },
                         { "openPath", s.OpenPath }, { "dir", s.Dir }, { "command", s.Command },
-                        { "target", s.Target }, { "delaySeconds", s.DelaySeconds },
+                        { "runAsAdmin", s.RunAsAdmin }, { "target", s.Target }, { "delaySeconds", s.DelaySeconds },
                     });
                 }
                 list.Add(new Dictionary<string, object> { { "name", def.Name }, { "steps", steps } });
@@ -189,6 +191,14 @@ namespace PyTools.Core
         }
 
         private static string Str(object v) { return v == null ? "" : v.ToString(); }
+        /// <summary>宽容布尔解析：JSON 原生 true/false 与字符串 "true"/"1" 均识别；缺省/畸形一律 false（兼容旧配置）。</summary>
+        private static bool Bool(object v)
+        {
+            if (v == null) return false;
+            if (v is bool) return (bool)v;
+            var s = v.ToString().Trim();
+            return string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1";
+        }
         private static object Get(Dictionary<string, object> dict, string key)
         {
             object v; return dict.TryGetValue(key, out v) ? v : null;
@@ -499,14 +509,27 @@ namespace PyTools.Core
                 if (string.IsNullOrWhiteSpace(step.Command)) return "命令为空";
                 if (string.IsNullOrWhiteSpace(step.Dir)) return "未设置项目目录";
                 if (!Directory.Exists(step.Dir)) return "目录不存在：" + step.Dir;
-                Process.Start(new ProcessStartInfo
+                try
                 {
-                    FileName = "cmd.exe",
-                    Arguments = "/d /k " + step.Command.Trim(),
-                    WorkingDirectory = step.Dir,
-                    UseShellExecute = true
-                });
-                return null;
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/d /k " + step.Command.Trim(),
+                        WorkingDirectory = step.Dir,
+                        UseShellExecute = true,
+                        // 管理员步骤（2026-11-30）：runas 触发 UAC；Verb 仅在 UseShellExecute=true 下生效。
+                        Verb = step.RunAsAdmin ? "runas" : null
+                    });
+                    return null;
+                }
+                catch (System.ComponentModel.Win32Exception ex) when (step.RunAsAdmin && ex.NativeErrorCode == 1223)
+                {
+                    return "已取消提权（UAC 未确认）"; // ERROR_CANCELLED：用户点了「否」→ 本步失败，可点失败节点重试
+                }
+                catch (Exception ex)
+                {
+                    return "启动 CMD 失败：" + ex.Message;
+                }
             }
 
             if (step.Type == WorkflowStepType.Path)

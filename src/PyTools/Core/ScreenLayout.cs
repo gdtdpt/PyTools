@@ -126,5 +126,23 @@ namespace PyTools.Core
             if (top > maxTop) top = maxTop;
             return Tuple.Create(left, top);
         }
+
+        /// <summary>
+        /// 工作区右上角定位（2026-11-30 工作流运行窗用：左上角与 CMD 默认窗口位置重叠，不便观察命令输出）。
+        /// 纯函数、单位与 work 一致（调用方传 DIP 工作区即返回 DIP）。cascadeIndex = 同屏已有实例数，
+        /// 每个新窗下移一截避免完全重叠；窗口过宽/工作区过窄时向左钳到工作区左缘。
+        /// </summary>
+        public static Tuple<double, double> TopRightInWork(Rect work, double width, double leftMargin,
+            double topMargin, double cascadeStep, int cascadeIndex)
+        {
+            if (work.IsEmpty || width <= 0) return Tuple.Create(0.0, 0.0);
+            var left = work.Right - width - leftMargin;
+            if (left < work.Left) left = work.Left;
+            var top = work.Top + topMargin + Math.Max(0, cascadeIndex) * Math.Max(0, cascadeStep);
+            // 至少留 120 单位可见高度（运行窗高度动态 SizeToContent，纵向按「至少可见一截」钳）
+            var maxTop = Math.Max(work.Top, work.Bottom - Math.Min(120, work.Height));
+            if (top > maxTop) top = maxTop;
+            return Tuple.Create(left, top);
+        }
     }
 }

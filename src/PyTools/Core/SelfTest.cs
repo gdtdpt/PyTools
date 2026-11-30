@@ -97,6 +97,22 @@ namespace PyTools.Core
                 return null;
             }));
 
+            results.Add(Test("多屏定位：TopRightInWork 右上角定位与级联", () =>
+            {
+                var work = new Rect(0, 0, 1920, 1040);
+                var p = ScreenLayout.TopRightInWork(work, 470, 12, 12, 28, 0);
+                if (p.Item1 != 1438 || p.Item2 != 12) return "首窗右上角错: " + p.Item1 + "," + p.Item2; // 1920-470-12
+                var p2 = ScreenLayout.TopRightInWork(work, 470, 12, 12, 28, 2);
+                if (p2.Item1 != 1438 || p2.Item2 != 68) return "级联错位: " + p2.Item1 + "," + p2.Item2; // 12+2*28
+                var narrow = ScreenLayout.TopRightInWork(work, 2000, 12, 12, 28, 0);
+                if (narrow.Item1 != 0) return "窗宽于工作区应钳到左缘: " + narrow.Item1;
+                var deep = ScreenLayout.TopRightInWork(work, 470, 12, 12, 28, 100);
+                if (deep.Item2 != 920) return "级联越界未钳: " + deep.Item2; // 1040-120
+                var empty = ScreenLayout.TopRightInWork(Rect.Empty, 470, 12, 12, 28, 0);
+                if (empty.Item1 != 0 || empty.Item2 != 0) return "空工作区应返回 0,0";
+                return null;
+            }));
+
             results.Add(Test("多屏定位：逐屏 DPI 换算（工作区 DIP = 物理 ÷ 该屏 Scale）", () =>
             {
                 var screen = new ScreenInfo { Available = true, Work = new Rect(3840, 0, 2560, 1400), Dpi = 144, Scale = 1.5 };
@@ -1887,7 +1903,7 @@ namespace PyTools.Core
                             Steps = new List<WorkflowStep>
                             {
                                 new WorkflowStep { Type = WorkflowStepType.App, Exe = "C:\\Program Files\\Git\\git-bash.exe", ArgsTemplate = "--cd={path}", OpenPath = "C:\\proj", DelaySeconds = 2 },
-                                new WorkflowStep { Type = WorkflowStepType.Cmd, Dir = "C:\\proj", Command = "npm run dev", DelaySeconds = 30 },
+                                new WorkflowStep { Type = WorkflowStepType.Cmd, Dir = "C:\\proj", Command = "npm run dev", RunAsAdmin = true, DelaySeconds = 30 },
                                 new WorkflowStep { Type = WorkflowStepType.Path, Target = "https://example.com" },
                                 new WorkflowStep { Type = "unknown", Exe = "x" }, // 未知类型应跳过
                             }
@@ -1901,6 +1917,8 @@ namespace PyTools.Core
                     if (def.Steps.Count != 3) return "未知类型应被跳过，实际 " + def.Steps.Count + " 步";
                     if (def.Steps[0].ArgsTemplate != "--cd={path}" || def.Steps[0].DelaySeconds != 2) return "app 步骤字段不符";
                     if (def.Steps[1].Command != "npm run dev" || def.Steps[1].DelaySeconds != 30) return "cmd 步骤字段不符";
+                    if (!def.Steps[1].RunAsAdmin) return "cmd 步骤 runAsAdmin 往返丢失";
+                    if (def.Steps[0].RunAsAdmin || def.Steps[2].RunAsAdmin) return "非管理员步骤不应被误置位";
                     if (def.Steps[2].Target != "https://example.com" || def.Steps[2].DelaySeconds != 0) return "path 步骤字段不符";
 
                     File.WriteAllText(path, "{不是 JSON");   // 畸形容忍
@@ -1921,6 +1939,36 @@ namespace PyTools.Core
                     return "有命令的 cmd 步骤应有效";
                 if (new WorkflowDef { Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Path, Target = "C:\\" } } }.IsValid())
                     return "名称为空应无效";
+                return null;
+            }));
+
+            results.Add(Test("工作流：CMD 管理员步骤（Clone / 旧配置默认 false / 摘要标记 / 宽容解析）", () =>
+            {
+                var admin = new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "npm run dev", RunAsAdmin = true };
+                if (!admin.Clone().RunAsAdmin) return "Clone 未保留 RunAsAdmin";
+                var plain = new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "npm run dev" };
+                if (plain.Clone().RunAsAdmin) return "普通步骤 Clone 误置位";
+                if (admin.Summary().IndexOf("管理员", StringComparison.Ordinal) < 0) return "管理员步骤摘要缺标记";
+                if (plain.Summary().IndexOf("管理员", StringComparison.Ordinal) >= 0) return "普通步骤摘要不应有管理员标记";
+
+                // 旧配置（无 runAsAdmin 字段）默认 false —— 向后兼容
+                var oldSteps = new System.Collections.ArrayList();
+                oldSteps.Add(new Dictionary<string, object> { { "type", "cmd" }, { "dir", "C:\\" }, { "command", "dir" } });
+                var oldRoot = new System.Collections.ArrayList();
+                oldRoot.Add(new Dictionary<string, object> { { "name", "old" }, { "steps", oldSteps } });
+                var oldList = WorkflowStore.ParseList(oldRoot);
+                if (oldList.Count != 1 || oldList[0].Steps.Count != 1) return "旧配置解析失败";
+                if (oldList[0].Steps[0].RunAsAdmin) return "旧配置无 runAsAdmin 字段应默认 false";
+
+                // 新字段：JSON 原生 bool 与字符串 "1" 都识别
+                var newSteps = new System.Collections.ArrayList();
+                newSteps.Add(new Dictionary<string, object> { { "type", "cmd" }, { "dir", "C:\\" }, { "command", "dir" }, { "runAsAdmin", true } });
+                newSteps.Add(new Dictionary<string, object> { { "type", "cmd" }, { "dir", "C:\\" }, { "command", "echo" }, { "runAsAdmin", "1" } });
+                var newRoot = new System.Collections.ArrayList();
+                newRoot.Add(new Dictionary<string, object> { { "name", "new" }, { "steps", newSteps } });
+                var newList = WorkflowStore.ParseList(newRoot);
+                if (newList.Count != 1 || newList[0].Steps.Count != 2) return "新配置解析失败";
+                if (!newList[0].Steps[0].RunAsAdmin || !newList[0].Steps[1].RunAsAdmin) return "runAsAdmin true/1 未解析";
                 return null;
             }));
 

@@ -57,6 +57,17 @@ namespace PyTools.Views
             _rowBorderHover = (Brush)FindResource("Border.Hover");
             _delBg = (Brush)FindResource("Diff.Del.Bg");
 
+            // 默认落鼠标所在屏工作区右上角（2026-11-30）：左上角与 CMD/PowerShell 默认窗口位置重叠，
+            // 命令输出被运行窗挡住不便观察。WPF Left/Top 是 DIP，WorkAreaDip 已按该屏 DPI 折算。
+            // 同屏已有运行实例时垂直级联，避免多窗完全重叠。
+            var dipWork = ScreenLayout.WorkAreaDip(ScreenLayout.CursorScreen());
+            if (!dipWork.IsEmpty)
+            {
+                var pos = ScreenLayout.TopRightInWork(dipWork, Width, 12, 12, 28, Windows.Count);
+                Left = pos.Item1;
+                Top = pos.Item2;
+            }
+
             _engine.Changed += OnEngineChanged;
             _engine.Finished += OnEngineFinished;
             var track = (Border)ProgressFill.Parent;

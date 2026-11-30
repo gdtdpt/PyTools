@@ -1185,6 +1185,22 @@ namespace PyTools.Windows
                 };
                 commandBox.LostFocus += (s, ev) => { step.Command = commandBox.Text; SaveWorkflows(); RefreshStepList(); };
                 panel.Children.Add(MakeLabelRow("命令", commandBox, 8));
+                // 管理员运行（2026-11-30）：仅 cmd 步骤提供；勾选后 launch 走 ShellExecute runas 触发 UAC。
+                // 放在命令输入框正下方（而非说明文字之后）——设置窗右列是 ScrollViewer，工作流页较长，
+                // 排在末尾会被窗口底部截住、用户以为没有这个选项（2026-11-30 用户反馈「勾选框在哪里」）。
+                // 每步独立进程、权限不传递；勾选的步骤点火时各自弹一次 UAC，取消则该步失败可重试。
+                var adminCheck = new CheckBox
+                {
+                    Content = "以管理员身份运行（运行时弹 UAC）",
+                    Margin = new Thickness(80, 6, 0, 0), // 与上方字段内容列左对齐（标签列 80 DIP）
+                    ToolTip = "勾选后该 CMD 步骤以管理员权限启动。注意：每个步骤是独立进程，权限不传递给后续步骤。"
+                };
+                var populatingAdmin = true; // 构造期置 IsChecked 会触发 Checked/Unchecked，守卫避免无谓保存/重入
+                adminCheck.Checked += (s, ev) => { if (!_loaded || populatingAdmin) return; step.RunAsAdmin = true; SaveWorkflows(); RefreshStepList(); };
+                adminCheck.Unchecked += (s, ev) => { if (!_loaded || populatingAdmin) return; step.RunAsAdmin = false; SaveWorkflows(); RefreshStepList(); };
+                adminCheck.IsChecked = step.RunAsAdmin;
+                populatingAdmin = false;
+                panel.Children.Add(adminCheck);
                 panel.Children.Add(new TextBlock
                 {
                     FontSize = 12,
