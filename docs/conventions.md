@@ -1,6 +1,10 @@
 # PyTools 编码约定
 
-本文件是给人的编码与协作约定；AI 代理的额外操作约束见根目录 `AGENTS.md`；需求受理与上下文续接规则见 `docs/task-workflow.md`；工具面板视觉规范见 `docs/design-system.md`；原生能力与 helper/sidecar 架构判定见 `docs/architecture.md`。与 README 冲突时以 README 为准；发现两份约定不一致时同步修正两处。
+> **阅读顺序（2026-12-01 加注）**：本文件主体写于 **v1（Electron）时期**，其中「原生 helper / sidecar」「工具面板 iframe 与 toolkit.js」「master 单分支」「`docs/task-log.md`」「`docs/design-system.md`」「`docs/architecture.md`」等条目不适用于 v2（.NET WPF 重写版），相关文件在 v2 仓库中已不存在。
+> **v2 的权威约定以根目录 `AGENTS.md` 为准**（技术栈、目录职责、样式令牌、构建自测、版本与提交纪律）；v2 的分支是 `main`，提交信息首行格式为 `类型(范围): 动宾摘要`，需求进度记在 `docs/active-task.md`。
+> 本文件仍有效的部分：格式基线、命名、异常与日志口径、Git 提交粒度、「先讨论设计再动手」的节奏。待 v2 稳定后整体重写。
+
+本文件是给人的编码与协作约定；AI 代理的额外操作约束见根目录 `AGENTS.md`；需求受理与上下文续接规则见 `docs/task-workflow.md`。与 README 冲突时以 README 为准；发现两份约定不一致时同步修正两处。
 
 ## 格式基线
 
@@ -67,9 +71,9 @@
 - 打开权限语义不变：`isKnownApp` = 扫描根目录下或清单命中；带启动参数的条目以 detached spawn 启动，工作目录为 exe 所在目录。
 - PyTools 挪目录后注册表 command 失效：启动时若开关为开，幂等重写（自愈）。
 
-## 原生 helper
+## 原生 helper（v1 历史条目，v2 无此机制）
 
-- 涉及原生能力、helper 或后台进程的需求，先读 `docs/architecture.md` 并按其判定结论选择实现形态；判定过程写入当前任务文档。
+- v1 时期：涉及原生能力、helper 或后台进程的需求，先读 `docs/architecture.md` 并按其判定结论选择实现形态（该文件 v2 已不存在）。v2 的对应判定直接记入当前任务文档。
 - helper 源码放 `native/<id>/`，Makefile 与 `build:<id>` script 同步建立；产物输出 `src/main/` 且不入库。
 - helper 只由主进程以数组参数 spawn，子命令白名单化；缺失或失败必须静默降级，不影响启动器。
 
@@ -85,13 +89,13 @@
 - master 单分支直推；提交信息首行中文单行，采用 `类型：对象/范围，关键行为或目标形态`。类型只用 `新增`、`修改`、`修复`、`重构`、`移除`、`同步`、`记录`；不把 `收尾`、`更新`、`调整`、`优化` 作为唯一语义。允许可选正文补充跨模块影响和验证结论。示例：`新增：结果操作菜单，应用和 vsc 项目支持 Tab 打开目录/复制/终端/scripts 动作`。
 - 一个提交做一件事；`dist/`、`node_modules/` 不入库。
 - 按 README 的分步节奏：完成一步 → 自验 → 用户确认 → 提交 → 下一步。
-- 新需求先写 `docs/active-task.md`；需求确认与开始编码是两个独立阶段，用户明确确认开始编码前不改源码。缺陷反馈直接修订当前任务的设计和实现步骤后继续修复。实现过程中持续更新任务状态，完成后回填 `docs/task-log.md`。
+- 新需求先写 `docs/active-task.md`；需求确认与开始编码是两个独立阶段，用户明确确认开始编码前不改源码。缺陷反馈直接修订当前任务的设计和实现步骤后继续修复。实现过程中持续更新任务状态，v2 不回填 `docs/task-log.md`（该文件已不存在），进度留在 `docs/active-task.md`。
 - 不碰用户未提交的在制品；发现别人的改动先弄清再共存。
 
 ## 文档
 
 - 项目目标见 `README.md`；阶段范围与验收见 `docs/project-plan.md`。
-- 跨需求架构判定（原生能力、helper/sidecar、子进程边界）见 `docs/architecture.md`。
+- 跨需求架构判定（原生能力、helper/sidecar、子进程边界）：v1 曾约定见 `docs/architecture.md`（已不存在）；v2 直接写入 `docs/active-task.md`。
 - 版本号升级规则见上文「版本号」。
 - 当前需求与进度见 `docs/active-task.md`；历史需求见 `docs/task-log.md`；工作流见 `docs/task-workflow.md`。
 - 文档全中文。新专项规范放 `docs/<主题>.md`；README 只留总纲，细节下沉到 docs/。

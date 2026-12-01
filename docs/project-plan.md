@@ -1,5 +1,9 @@
 # PyTools 阶段计划与验收
 
+> **历史文档（2026-12-01 加注）**：本文件记录的是 **v1（Electron）时代**的阶段划分与验收记录，已停止更新。
+> v2（.NET Framework 4.6.2 / WPF 重写版）的里程碑与设计见 `docs/v2-plan.md`、`docs/v2-rewrite-matrix.md`、`docs/v2-m*-design.md`；
+> 当前进度见 `docs/active-task.md`。文中引用的 `docs/design-system.md`、`docs/architecture.md` 等文件在 v2 仓库中不存在。
+
 本文件是项目推进的单一事实来源。每完成一个阶段，先执行该阶段验证，再把状态与验收记录更新回本文件；未通过时不进入下一阶段。
 
 ## 推进规则
