@@ -1565,11 +1565,22 @@ namespace PyTools
 
             if (!isDir && !isFile) { _view.ShowToast("路径不存在：" + path); return; }
 
-            Logger.Info("favorites open " + path);
-            // 壳隐藏后再开：Topmost 前台壳会把新开的资源管理器压到底层（同路径行，2026-12-01）
+            Logger.Info("favorites open " + path + (isDir ? " (dir)" : " (file)"));
+            // 壳隐藏后再开：Topmost 前台壳会把新开的窗口压到底层（同路径行，2026-12-01）
             HideSummon(false, delegate
             {
-                var ok = ShellWindows.OpenExplorer(path, !isDir);
+                bool ok;
+                if (isFile)
+                {
+                    // 文件走系统默认程序（ShellExecute，同路径行 OpenItem 口径）；
+                    // 「在资源管理器中显示」保留在条目动作（fav-reveal）里
+                    ok = ShellWindows.OpenItem(path);
+                }
+                else
+                {
+                    // 目录：资源管理器打开（无「选中」语义）
+                    ok = ShellWindows.OpenExplorer(path, false);
+                }
                 if (!ok) Logger.Error("favorites open failed: " + path);
             });
         }
@@ -1806,6 +1817,14 @@ namespace PyTools
                 case "fav-copy-path":
                     FinishAction(CopyText(entry.Path));
                     return;
+                case "fav-cmd":
+                case "fav-ps":
+                {
+                    // 收藏目录条目「在 CMD/PowerShell 打开目录」（2026-12-01）：动作表只在目录条目给出，
+                    // 路径即目录直接传——不走 TargetDirOf（会把目录当文件取父目录）
+                    FinishAction(OpenTerminal(actionId == "fav-cmd" ? "cmd" : "powershell", entry.Path));
+                    return;
+                }
                 case "fav-edit-group":
                     // 组行动作（2026-12-01）：改配置窗（改名 / 增删 / 收藏窗显示形式）
                     OpenFavoriteWindow(_favorites.Find(entry.GroupName));

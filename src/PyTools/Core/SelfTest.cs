@@ -2600,23 +2600,31 @@ namespace PyTools.Core
                 finally { TryDeleteDir(dir); }
             }));
 
-            results.Add(Test("收藏：条目动作表（不含「新窗口打开」）与管理行零动作", () =>
+            results.Add(Test("收藏：条目动作表（文件 3 项 / 目录多终端两项，不含「新窗口打开」）与管理行零动作", () =>
             {
                 var dir = TempClipDir();
                 try
                 {
+                    var file = Path.Combine(dir, "note.txt");
+                    File.WriteAllText(file, "x");
                     var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
                     var group = favs.Create("素材");
-                    favs.AddItems(group, new[] { dir });
-                    var itemRow = Favorites.BuildItemRows(group, "")[0];
-                    var actions = Favorites.BuildActions(itemRow);
-                    if (actions.Count == 0) return "收藏条目应有动作";
-                    foreach (var action in actions)
+                    favs.AddItems(group, new[] { file, dir });
+                    var rows = Favorites.BuildItemRows(group, "");
+                    var fileActions = Favorites.BuildActions(rows[0]);
+                    if (fileActions.Count != 3) return "文件条目应有 3 项动作（显示/复制/移除），实际 " + fileActions.Count;
+                    foreach (var action in fileActions)
+                        if (action.Id == "fav-cmd" || action.Id == "fav-ps") return "文件条目不该有终端动作：" + action.Title;
+                    var dirActions = Favorites.BuildActions(rows[1]);
+                    if (dirActions.Count != 5) return "目录条目应有 5 项动作（含 CMD/PowerShell），实际 " + dirActions.Count;
+                    if (dirActions[2].Id != "fav-cmd" || dirActions[2].Hint != "T") return "目录条目第 3 项应为 CMD（T）";
+                    if (dirActions[3].Id != "fav-ps" || dirActions[3].Hint != "S") return "目录条目第 4 项应为 PowerShell（S）";
+                    foreach (var action in dirActions)
                     {
                         if (action.Id == "open-new" || action.Title.IndexOf("新窗口", StringComparison.Ordinal) >= 0)
                             return "收藏条目不该提供新窗口打开：" + action.Title;
                     }
-                    if (Favorites.BuildActions(Favorites.BuildItemRows(group, "")[1]).Count != 0)
+                    if (Favorites.BuildActions(rows[2]).Count != 0)
                         return "管理行（修改收藏夹）不该有动作";
 
                     // 组行：修改收藏夹 + （有死链时）清理——P1 的「打开常驻窗」以后插这张表

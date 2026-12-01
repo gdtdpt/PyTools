@@ -468,6 +468,14 @@ namespace PyTools.Core
             {
                 actions.Add(new ActionItem("fav-reveal", "在资源管理器中显示", "F"));
                 actions.Add(new ActionItem("fav-copy-path", "复制路径", "P"));
+                // 目录条目：终端两项（标题/热键与路径行动作面板同款，2026-12-01）
+                bool isDir = false;
+                try { isDir = Directory.Exists(entry.Path); } catch { }
+                if (isDir)
+                {
+                    actions.Add(new ActionItem("fav-cmd", "在 CMD 打开目录", "T"));
+                    actions.Add(new ActionItem("fav-ps", "在 PowerShell 打开目录", "S"));
+                }
                 actions.Add(new ActionItem("fav-remove", "从收藏移除", "D"));
                 return actions;
             }

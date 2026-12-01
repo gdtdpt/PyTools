@@ -1417,3 +1417,41 @@ dev1～dev5 累计验收通过（含「新建收藏夹行去掉文字加号」�
 GitHub Release `v2.4.0` 一次建成，附件 `PyTools-2.4.0-win64.zip`（311588 B，与本地一致）。
 Release 地址：https://github.com/gdtdpt/PyTools/releases/tag/v2.4.0
 文档同步提交 ba387e5（README 重写 + conventions/task-workflow 悬空引用修正）随本次推送一并上远端。
+
+## 缺陷修复：收藏文件条目回车打开了资源管理器（2026-12-01）
+
+**现象**：收藏夹记录的是文件时，清单里选中回车却打开文件资源管理器，而不是用系统默认程序打开该文件。
+
+**根因**：`App.xaml.cs` 的 `OpenFavoriteItem` 对目录和文件一律走 `ShellWindows.OpenExplorer(path, !isDir)`——文件被带上了「选中」语义（`select=true`），变成了资源管理器定位，从未调用 ShellExecute。README 的口径（「目录进资源管理器、文件交默认程序」）本来就是对的，代码没跟上。
+
+**修复**：`OpenFavoriteItem` 分流——文件走 `ShellWindows.OpenItem`（ShellExecute 默认动词，与路径行同口径）；目录维持 `OpenExplorer(path, false)`。「在资源管理器中显示」保留在条目动作 `fav-reveal`（Ctrl+Enter → F），文件定位语义不丢。
+
+**验证**：构建 OK；selftest 149 全过（只改运行时分流，自测口径不变）。真机验证点：
+1. 收藏一个文件（如 .txt / .pdf），`fav ` 进清单 → 进组 → 回车：应弹默认程序；
+2. 同条目 `Ctrl+Enter` → F：仍在资源管理器中选中该文件；
+3. 收藏目录回车：仍进资源管理器。
+版本不进位，等真机验证通过后再按「一个故障一个版本号」进位 2.4.1。
+
+### 增强同批：收藏目录条目动作补 CMD / PowerShell（2026-12-01）
+
+用户提出：收藏的是目录时，条目动作里也要有「在 CMD / PowerShell 打开目录」。
+
+- `Favorites.BuildActions`：条目行在路径是目录时（`Directory.Exists` 现判）追加 `fav-cmd`（在 CMD 打开目录，T）/ `fav-ps`（在 PowerShell 打开目录，S）——标题与热键同路径行动作面板，置于「复制路径」之后、「从收藏移除」之前；文件条目不加。
+- `App.xaml.cs` 动作分发：`fav-cmd`/`fav-ps` → `OpenTerminal(..., entry.Path)`——**直接传条目路径**，不走 `TargetDirOf`（它把目标当文件取父目录，目录条目会得到上级目录）。收口走 `FinishAction`（成功收窗 / 失败 toast），与路径行 `cmd`/`powershell` 动作同一实现（TerminalLauncher）。
+- 自测「收藏：条目动作表」改为断言 文件 3 项 / 目录 5 项（含 T/S 热键与顺序）、「新窗口打开」禁入口径不变。selftest 149 全过；README 动作表同步。
+- 与上一条缺陷修复（文件条目回车走默认程序）同批，等真机验收后一并进位 2.4.1。
+
+### 2.4.1-dev1 中间包（2026-12-01）
+
+用户反馈 `bin\Release\PyTools.exe` 运行后「好像不是最新的」→ 出 dev 包验收：`AssemblyInformationalVersion` 进位
+`2.4.1-dev1`（含本页两处改动：文件条目回车走默认程序 + 目录条目动作补 CMD/PowerShell），
+构建 → selftest 149 全过 → 打包 `dist/PyTools-2.4.1-dev1-win64.zip`（313556 B，内含 PyTools.exe + README.md，与 2.4.0 包结构一致）。
+**不打 tag、不写 release-notes**；exe 内嵌版本串已核实为 `2.4.1-dev1`（PowerShell 的 VersionInfo 有按路径缓存假象，读空时以二进制内串为准）。
+验收通过后去掉 `-dev1` 后缀进位正式 `2.4.1`。
+
+### 2.4.1 验收结论与收口（2026-12-01）
+
+用户对 `2.4.1-dev1` 验收**通过**（文件条目默认程序打开 + 目录条目 CMD/PowerShell 动作）。收口：
+- `AssemblyInformationalVersion` 去后缀进位 `2.4.1`，构建 + selftest 149 全过，exe 内嵌版本串已核实。
+- 产物 `dist/PyTools-2.4.1-win64.zip`（313539 B），发布说明 `dist/release-notes-2.4.1.md`；`docs/release-notes.md`、`docs/v2-plan.md` 同步。
+- 远端 `v2.4.1` tag 已查无占用。**本地 tag v2.4.1，未推送、未建 Release，等用户说「可以发布」**。
