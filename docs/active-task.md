@@ -1176,6 +1176,6 @@ selftest 131 全过。新增探针开关 `--explorer-test=<路径>[|select]`（�
 
 dev5 真机验收通过：路径行三类动作、动作面板「打开所在目录」、快搜 `Ctrl+Enter` 新开窗口均正常，资源管理器窗口到手即在前台。⑦ 的地址栏相对路径问题用户反馈「好像修复了」（本轮未改动 `TryNavigate`，疑为抢前台后地址栏重绘表现的旁证；若复现再按截图定方案）。
 
-版本进位 `2.3.0`，产物 `dist/PyTools-2.3.0-win64.zip`，**待发布**（本地已打 tag `v2.3.0`，等用户说「可以发布」再 push + 建 Release）。
+版本进位 `2.3.0`，产物 `dist/PyTools-2.3.0-win64.zip`，**已于 2026-12-01 发布**：tag `v2.3.0`（commit `df64975`）+ GitHub Release https://github.com/gdtdpt/PyTools/releases/tag/v2.3.0 。
 
 
