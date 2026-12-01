@@ -4,7 +4,7 @@ AI 代理动手前必须读完本文件，并按需读 `docs/v2-plan.md`、`docs
 
 ## 项目一句话
 
-PyTools：启动器 + 常用工具集，.NET Framework 4.6.2 / WPF，单 exe 零部署，目标机为内网脱机 Win10 1709 x64。前身是 Electron 版 PyTools（旧仓库 `pytools`，冻结于 tag `v1-final`，仅修致命缺陷）；本仓库由其 `v2/` 子目录剥离而来，提交历史连续。
+PyTools：启动器 + 常用工具集，.NET Framework 4.6.2 / WPF，单 exe 零部署，面向 Windows 10 x64。前身是 Electron 版 PyTools（旧仓库 `pytools`，冻结于 tag `v1-final`，仅修致命缺陷）；本仓库由其 `v2/` 子目录剥离而来，提交历史连续。
 
 ## 硬性不变量（违反即返工）
 

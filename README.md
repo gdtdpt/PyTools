@@ -1,6 +1,6 @@
 # PyTools
 
-Windows 桌面启动器 + 常用工具集。.NET Framework 4.6.2 / WPF 单文件应用，**拷贝即用、无需安装任何运行时**，目标环境为内网脱机 Windows 10 x64。
+Windows 桌面启动器 + 常用工具集。.NET Framework 4.6.2 / WPF 单文件应用，**拷贝即用、无需安装任何运行时**，适用于 Windows 10 x64 及以上。
 
 ## 安装
 
