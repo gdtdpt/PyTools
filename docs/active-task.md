@@ -337,7 +337,7 @@
 | 2 | 打开自动填剪贴板文本 | **填**（复制外文即呼出翻译是主路径），需要空白时动作面板「清空」 |
 | 3 | 源语言自动时是否单次请求 | **单次**（v1 两次往返，多花一次额度；模型自判后回 detectedLang） |
 | 4 | 互换行为 | **语言对调 + 译文搬回源栏**（回译场景一步到位） |
-| 5 | 语言集 | **继续中英日三语**（内网场景够用，后续按需扩展） |
+| 5 | 语言集 | **继续中英日三语**（离线场景够用，后续按需扩展） |
 
 ### ai-translate 已实现清单（2026-11-05，已验收）
 
@@ -471,13 +471,13 @@
 - 本地 mock OpenAI 服务验证成功路径：设置「共 3 个模型，选择即生效」；regex 视图粘贴测试文本 → Ctrl+Enter → A → 表达式 `\d+` 填入、g/i 标志按返回设置、匹配/高亮/替换三块刷新、状态栏「AI 已生成 · deepseek-flash · 置信度 90 · 提取数字序列」。
 - 修两个探针期真 bug：① `RefreshAiModels` 在 `_loaded=true` 前调用被入口守卫拦掉（下拉空、提示行空）；② `--settings` 不在 debug 分支。
 
-**待真机验收清单**（内网 deepseek 真实 key）：① 设置拉到真实清单、切换模型写回、重启保持；② 真实生成（tool_choice 路径）+ 思考模型降级路径；③ 断网/超时 UI 不冻结、文案可读；④ AI 未配置时动作面板不出现 AI 项。
+**待真机验收清单**（本地配置的 deepseek 真实 key）：① 设置拉到真实清单、切换模型写回、重启保持；② 真实生成（tool_choice 路径）+ 思考模型降级路径；③ 断网/超时 UI 不冻结、文案可读；④ AI 未配置时动作面板不出现 AI 项。
 
 **设计讨论记录（2026-11-05 三轮拍板）**：
 
 **一、共享层 `Core/AiClient.cs`（新建）**
 
-- **配置**：读 `AppDirectory/ai-local.json`（与 v1 同名同字段：`enabled/provider/baseUrl/model/apiKey/temperature/maxTokens`；内网部署时手工放置，**不进包**，v1 pack 规则同款——v2 打包机制出现时须列入禁带清单）。
+- **配置**：读 `AppDirectory/ai-local.json`（与 v1 同名同字段：`enabled/provider/baseUrl/model/apiKey/temperature/maxTokens`；部署时手工放置，**不进包**，v1 pack 规则同款——v2 打包机制出现时须列入禁带清单）。
 - **多模型（2026-11-05 用户提出，三次修正定稿：选择放设置窗口，列表来自服务端）**：`GET {baseUrl}/models`（Bearer，OpenAI 兼容端点）拉取 `data[].id`；配置**不维护模型列表**，顶层 `model` 字段即当前选中项。**切换入口 = 设置窗口新增「AI」分组**：模型 ComboBox（后台拉取填充，带「刷新」按钮）+ 选中即写回 `model` 字段（点击即生效约定）；拉取失败 → 提示行给原因，ComboBox 保留当前 model 兜底项可选，**不影响生成功能**。请求全部按当前 `model` 发。
 - **Status()**：enabled → provider 白名单（`internal-openai-compatible`）→ baseUrl → model → apiKey，逐项给出不可用原因（v1 语义照搬）。
 - **请求**：HttpClient（BCL，零第三方）POST `{baseUrl}/chat/completions`，Bearer 认证，30s 超时 + CancellationToken，async/await 不卡 UI。⚠️ .NET 4.6.2 默认不含 TLS 1.2，须 `ServicePointManager.SecurityProtocol |= Tls12`（经典坑）。
@@ -521,7 +521,7 @@ Status 六态判断、/models 响应解析（data[].id 提取/空清单/畸形�
 
 **五、真机联调**
 
-内网 deepseek-flash 实测两轮：tool_choice 成功路径 + 思考模型降级路径；断网/超时验证 UI 不冻结、文案可读；设置窗口拉模型清单、切换后立即用新模型生成。
+deepseek-flash 实测两轮：tool_choice 成功路径 + 思考模型降级路径；断网/超时验证 UI 不冻结、文案可读；设置窗口拉模型清单、切换后立即用新模型生成。
 
 **改动面**：新增 `Core/AiClient.cs`；`Views/RegexView.xaml(.cs)` 接入；`Windows/SettingsWindow.xaml(.cs)` 加「AI」分组（模型 ComboBox + 刷新 + 原因提示行）；`Core/SelfTest.cs` 补用例；csproj 挂新文件。
 
@@ -961,7 +961,7 @@ v1 缺陷（2026-11-04 实测）闭环：Electron `setLoginItemSettings` 的 Run
 - 第三方进 Win11 新右键菜单（一级）唯一受支持路径：`IExplorerCommand` COM DLL + 包标识（完整 MSIX 或稀疏包，`windows.fileExplorerContextMenus` 清单扩展，`comServer` 注册 CLSID；PowerToys 同款）。
 - 传统注册表 verb（当前 `ContextMenuRegistry` 写的 HKCU\...\shell\AddToPyTools）只进旧版菜单；26H2（KB5127936，2026-11 推送）起新菜单可自定义但旧版菜单默认隐藏，注册表条目需在「设置 → 个性化 → 右键菜单」手动启用才可见。
 - 技术栈可行性：**可以支持**——有 .NET Framework 4.8 托管 COM DLL 实现 IExplorerCommand 的开源先例（GitHub IExplorerCommand-Template）；打包 COM 激活跑 dllhost 代理进程，规避托管代码进 explorer.exe 的经典担忧；makeappx/signtool 仅构建期需要（Windows SDK），不破零运行时依赖。
-- 代价三条：① 交付物单 exe →「exe + x64 COM DLL + 稀疏包 msix」三件套（DLL 须 x64 且内嵌 MSIX identity manifest，踩坑点：缺了 Explorer 不加载）；② 装签名证书需一次管理员（asInvoker 破例；内网企业 CA 已受信可免）；③ Invoke 实现为拉起 `PyTools.exe --add-app=<选中路径>`，运行时按系统版本分流（Win10 1709 无新菜单，旧注册表路径必须保留）。
+- 代价三条：① 交付物单 exe →「exe + x64 COM DLL + 稀疏包 msix」三件套（DLL 须 x64 且内嵌 MSIX identity manifest，踩坑点：缺了 Explorer 不加载）；② 装签名证书需一次管理员（asInvoker 破例；企业 CA 已受信可免）；③ Invoke 实现为拉起 `PyTools.exe --add-app=<选中路径>`，运行时按系统版本分流（Win10 1709 无新菜单，旧注册表路径必须保留）。
 - 短期验证路径（未做）：在 26H2 机器「设置 → 个性化 → 右键菜单」启用第三方子菜单，确认注册表条目可找回。
 
 **状态**：暂缓（2026-11-23 用户决定）。重新启动时从本节读结论，无需重查。

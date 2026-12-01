@@ -220,7 +220,7 @@ dist\pytools-win32-x64\pytools.exe --version
 **范围**
 
 - 开机自启、重启驻留、离线运行、异常兜底。
-- 目标机是内网脱机 Windows 10 1709 x64。
+- 目标机是 Windows 10 x64。
 
 **命令验证**
 
@@ -231,7 +231,7 @@ dist\pytools-win32-x64\pytools.exe --version
 1. 固定部署路径 `C:\Apps\pytools`，路径不含空格。
 2. 启动后托盘开启“开机自启”，重启系统后 PyTools 自动驻留托盘。
 3. 重启后热键、搜索、三个工具全部可用。
-4. 拔掉网络或保持内网无外网状态，功能不受影响。
+4. 拔掉网络或保持无外网状态，功能不受影响。
 5. 若黑屏、花屏或窗口不刷新，用 `C:\Apps\pytools\pytools.exe --disable-gpu` 重试，并记录结果。
 
 **通过标准**
