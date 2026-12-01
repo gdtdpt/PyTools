@@ -2418,22 +2418,17 @@ namespace PyTools.Core
                 return null;
             }));
 
-            results.Add(Test("匹配度：扣分（名字 > exe 名 > 目录名，收藏类半档）", () =>
+            results.Add(Test("匹配度：扣分（显示名 > exe 名 > 目录名，档位压过扣分）", () =>
             {
                 var appExact = MatchScore.ForApp(MatchScore.Exact, 0);
                 var appExe = MatchScore.ForApp(MatchScore.Exact, 1);
                 var appFolder = MatchScore.ForApp(MatchScore.Exact, 2);
                 var appPrefix = MatchScore.ForApp(MatchScore.Prefix, 0);
-                var favExact = MatchScore.ForFavorite(MatchScore.Exact);
-                var favPrefix = MatchScore.ForFavorite(MatchScore.Prefix);
+                var initialsExact = MatchScore.ForInitials(MatchScore.Exact);
                 if (!(appExact > appExe && appExe > appFolder)) return "同档里应 显示名 > exe 名 > 目录名";
                 if (!(appFolder > appPrefix)) return "档位应压倒扣分：目录名精确必须高于显示名前缀";
-                if (!(appExact > favExact && favExact > appPrefix))
-                    return "收藏半档没落在「应用精确」与「应用前缀」之间：appExact=" + appExact
-                           + " favExact=" + favExact + " appPrefix=" + appPrefix;
-                if (!(favPrefix > MatchScore.ForApp(MatchScore.Contains, 0)))
-                    return "组名前缀命中应压过应用仅包含命中";
-                if (MatchScore.ForApp(MatchScore.None, 0) != 0 || MatchScore.ForFavorite(MatchScore.None) != 0)
+                if (initialsExact != appExe) return "拼音首字母精确应与 exe 名精确同分";
+                if (MatchScore.ForApp(MatchScore.None, 0) != 0 || MatchScore.ForInitials(MatchScore.None) != 0)
                     return "不命中应得 0 分";
                 return null;
             }));

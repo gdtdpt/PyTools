@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace PyTools.Core
 {
-    /// <summary>带分数的命中行：应用、收藏组行、收藏条目行共用同一根轴。</summary>
+    /// <summary>带分数的命中行（当前只有应用入池；结构保留，便于将来别类结果再进同一根轴）。</summary>
     public sealed class MatchHit
     {
         public readonly AppEntry Entry;
@@ -25,16 +25,15 @@ namespace PyTools.Core
     /// <summary>
     /// 主搜索的匹配度评分（2026-12-01 定稿）。
     ///
-    /// 一根轴：<c>档位 × 100 − 扣分</c>。档位管「匹配得多准」，扣分管「命中的是名字还是捎带字段、
-    /// 属于哪一类」。两件事分开，才不用为每种组合硬编码一个次序。
+    /// 一根轴：<c>档位 × 100 − 扣分</c>。档位管「匹配得多准」，扣分管「命中的是名字还是捎带字段」。
+    /// 两件事分开，才不用为每种组合硬编码一个次序。
     ///
     ///   Exact 5 完全相同 · Prefix 4 前缀 · WordStart 3 词首 · Contains 2 包含 · Weak 1 拼音/路径兜底
     ///
-    /// 扣分：应用命中显示名 0、命中 exe 名或拼音首字母 20、命中目录名 40；收藏类（组行 + 条目行）一律 50（半档）。
+    /// 扣分：命中显示名 0、命中 exe 名或拼音首字母 20、命中目录名 40。
     ///
-    /// 这个 50 是关键：组名精确命中 450 压在「应用前缀命中 400」之上、又输给「应用精确命中 500」——
-    /// 也就是用户要的那两条：匹配都很勉强时收藏夹先出，有精确的应用命中时应用先出。
-    /// 改 -50 这一个常量就能整体调收藏夹的存在感，不需要动排序结构。
+    /// 只服务应用块——收藏与工作流 2.4.0 起退出主搜索，各自走专属列表态，不再与应用比名次
+    /// （原先的「收藏类半档折扣 FavoritePenalty」已随之删除，不要再加回来）。
     /// </summary>
     public static class MatchScore
     {
@@ -51,9 +50,6 @@ namespace PyTools.Core
         /// <summary>命中目录名的扣分。</summary>
         public const int FolderPenalty = 40;
 
-        /// <summary>收藏类半档折扣：让同档匹配下应用优先，但压不住更准的收藏命中。</summary>
-        public const int FavoritePenalty = 50;
-
         // ---- 应用 ----
 
         /// <summary>应用关键词打分：rank 0 = 显示名，1 = exe 名，2 = 目录名（与 AppScanner 的 Keywords 顺序一致）。</summary>
@@ -68,14 +64,6 @@ namespace PyTools.Core
         public static int ForInitials(int tier)
         {
             return tier == None ? 0 : tier * 100 - KeywordPenalty;
-        }
-
-        // ---- 收藏 ----
-
-        /// <summary>收藏组行 / 收藏条目行：一律半档折扣。</summary>
-        public static int ForFavorite(int tier)
-        {
-            return tier == None ? 0 : tier * 100 - FavoritePenalty;
         }
 
         // ---- 档位 ----
