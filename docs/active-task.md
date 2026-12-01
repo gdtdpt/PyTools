@@ -1461,3 +1461,87 @@ Release 地址：https://github.com/gdtdpt/PyTools/releases/tag/v2.4.0
 用户确认「可以发布」。远端复查 `v2.4.1` 无占用（网络抖动 4 次后拿到真实结果）；推送 `main 2cac92b..85371ed` 与 tag `v2.4.1`（第 2 次尝试成功）；
 GitHub Release 一次建成：https://github.com/gdtdpt/PyTools/releases/tag/v2.4.1 ，附件 `PyTools-2.4.1-win64.zip`（313539 B，与本地一致，非 draft）。
 状态回填（本节 + v2-plan）随发布提交推送。
+
+---
+
+# 窗口排布 P0 设计稿（2026-12-01）
+
+状态：**方案已确认（逐项讨论定稿），待用户说「开始编码」**
+更新时间：2026-12-01
+
+## 需求
+
+用户参考 Raycast 的窗口管理（Window Management 排布命令 + Switch Windows 窗口选择 + Ctrl+K 动作面板），
+希望 PyTools 能排布窗口大小/位置。经讨论收窄为 P0：**只作用于「呼出壳之前的焦点窗口」**，做五个排布动作；
+窗口枚举列表（对标 Switch Windows）留 P1，全局热键直达留 P2。
+
+## 目标
+
+- 呼出壳 → 输 `win␣` / `窗口␣` 进排布清单 → 过滤 → 回车执行 → 壳收起、目标窗口落位
+- 五个动作：左半屏 / 右半屏 / 最大化 / 居中 / 恢复上次位置
+- 逐屏 DPI 物理像素落位，多屏正确
+
+## 非目标（P0 明确不做）
+
+- 窗口枚举 / 最近窗口列表（P1，对标 Raycast Switch Windows；列表只给文本标题+应用名，不做缩略图）
+- 全局热键直达排布（P2；需避开系统 Win+方向键贴靠，默认不绑、设置里自配）
+- 循环档位（½→⅔→⅓ Cycling）、多层几何回溯栈、多窗口场景布局
+
+## 已确认的设计决策（讨论记录）
+
+1. **入口**：别名 + 空格进专属清单态（`win` / `窗口` 双别名，同 fav/wf 纪律），不进主搜索；不做"呼出即生效"。
+2. **清单形态**：行 = 动作（同 wf 清单语言：打字过滤、`ListNav` 回环、回车执行、`Esc` 退回普通搜索）；
+   **行尾不挂快捷字母**——字母提示只属于 Ctrl+Enter 动作面板，清单态不用（用户指出草图混淆了两层设计语言，已修正）。
+   首行为信息行：副标题亮出目标窗口标题（"排布当前窗口：xxx"），不可执行，防改错窗。
+3. **目标窗口**：`ShowSummon` 之前的 `GetForegroundWindow`（呼出壳本就记录该值用于焦点恢复），执行链全程持有该 hwnd。
+4. **恢复语义**：每窗口**一层**快照——执行任一排布动作前先存当前几何；恢复=回快照且再存当前（连续两次恢复在两状态间切换）；
+   手动拖动不算排布、不清快照；窗口从没被排布过 → 恢复行灰置；会话内存不落盘，窗口关闭/壳重启即作废。
+5. **最大化语义**：落位到工作区整幅（物理像素 SetWindowPos），**不用 `SW_MAXIMIZE`**——保留"可恢复"能力（系统最大化态会让恢复语义失效，同 Raycast「填满但保留任务栏」口径）。
+6. **图标**：5 个新 IconKey 线稿（`Icon.WinLeft/WinRight/WinMax/WinCenter/WinRestore`）——「屏幕外框 + 目标区域内框」双矩形语言；
+   纯 stroke 几何零模板改动；填充高亮变体不做（真机看效果后再议）。selftest IconKey 全覆盖校验自动扩展。
+7. **版本号**：新用户可见能力 → MINOR 进位，目标 **2.5.0**；正式号等真机验收通过。
+
+## 方案说明
+
+**新增 `Core/WindowArrange.cs`**（对齐 Favorites/Workflow 的模块形态）：
+- `ModeAliases` = win / 窗口；`BuildRows(target)` 产出信息行 + 五动作行（IconKey、灰置逻辑在此层）。
+- 动作 id：`win-left` / `win-right` / `win-max` / `win-center` / `win-restore`；过滤匹配标题。
+
+**几何落位（新 `Native` 补充或在 WindowArrange 内聚）**：
+- 量测：`DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` 取真实边界（避开 GetWindowRect 的不可见阴影边）；
+  `MonitorFromWindow` → `GetMonitorInfo` 物理工作区 → `Shcore.GetDpiForMonitor`；
+- 落位：`SetWindowPos` 物理像素；左/右半=工作区宽一半×全高；最大化=工作区整幅；居中=尺寸不变居中；
+  窗口跨屏 DPI 差异的尺寸换算沿用呼出窗定位链的既有结论（先挪位再钉尺寸）。
+- 时序：**壳隐藏后再落位**（`HideSummon(false, …)` 同收藏打开链），restoreFocus=false 不抢回旧前台；
+  hwnd 在呼出时已抓住，HideSummon 的焦点变化不影响目标。
+
+**窗口过滤（哪些窗口可排布）**：`IsWindowVisible` 且有标题、非 `WS_EX_TOOLWINDOW`、非 cloaked
+（`DWMWA_CLOAKED` 剔除隐形 UWP）、非最小化（最小化窗口先 `ShowWindow(SW_RESTORE)` 再排布）；
+提权窗口 `SetWindowPos` 被 UIPI 拒绝 → toast「窗口以管理员权限运行，无法排布」；全屏独占窗口跳过并提示。
+
+## 实现步骤
+
+1. [ ] `Native`：补 DWM WINDOWATTRIBUTE / GetMonitorInfo / SetWindowPos 相关 P/Invoke（部分已有，盘点复用）
+2. [ ] `Core/WindowArrange.cs`：别名、行构建、动作定义、灰置、快照栈（会话内存）
+3. [ ] `Themes/Icons.xaml`：5 个线稿 IconKey
+4. [ ] `SummonView`：`_listMode` 增 Windows 态 + RefreshModeList 分支（复用 ModeAlias/ListNav 框架）
+5. [ ] `App.xaml.cs`：路由 `RunWindowArrange`（呼出时抓 hwnd → 动作分发 → HideSummon 后落位 → toast/灰置口径）
+6. [ ] 自测：别名解析、行构建、快照压栈/恢复语义、灰置、IconKey 覆盖
+7. [ ] 探针：`--win-list`（同 --fav-list 模式）截图自验清单形态
+8. [ ] 真机验收单（见下）
+
+## 验证
+
+1. 命令验证：`--selftest` 全过（含新增用例）；`tools/build.ps1` 构建干净。
+2. 真机验收（用户执行，逐条有通过标准）：
+   - `win␣` 进清单，首行副标题 = 呼出前焦点窗口标题；`win 左` 过滤只剩左半屏；
+   - 对记事本依次执行 左半 → 最大化 → 恢复：恢复回到"左半前"的原始位置；再按一次恢复回到最大化（两态切换）；
+   - 多屏：把窗口挪到副屏再呼出排布，按**副屏**工作区落位；
+   - 管理员运行的窗口：toast 提示不崩溃；最小化窗口：先还原再排布；
+   - `Esc` 退回普通搜索；上下键回环 + 循环提示照常。
+
+## 进度记录
+
+| 时间 | 状态 | 说明 |
+|---|---|---|
+| 2026-12-01 | 方案已确认 | Raycast 调研 → P0/P1/P2 分期 → 别名/清单形态/恢复语义/图标逐项定稿 |
