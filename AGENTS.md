@@ -18,6 +18,7 @@ PyTools：启动器 + 常用工具集，.NET Framework 4.6.2 / WPF，单 exe 零
 8. **关键路径强制打日志**（热键注册、呼出/收起耗时、恢复尝试），日志初始化失败必须静默降级、绝不崩溃。
 9. PowerShell 交付脚本 UTF-8 with BOM + `[Console]::OutputEncoding = UTF8`；param 不给依赖 `$PSScriptRoot` 的默认值。
 10. 版本号纪律沿用全局约定：`<下一正式号>-devN` 为中间包（用完即作废），正式号只留给真机验证通过的那次构建；发布需用户明确说「可以发布」，远端 tag 一经发布即永久占用。
+11. **GitHub Release 信息形式一律按 `docs/release-template.md`**（2026-12-01 起定稿）：标题 `v<版本>`，正文 `# PyTools <版本>` + 修复/新增/改进/升级章节，使用者视角措辞，不含部署环境细节；正文存 `dist/release-notes-<版本>.md`，摘要并入 `docs/release-notes.md`。
 
 ## 目录职责
 
