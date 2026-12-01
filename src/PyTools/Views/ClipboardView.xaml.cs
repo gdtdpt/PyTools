@@ -213,12 +213,12 @@ namespace PyTools.Views
 
             if (e.Key == Key.Down || (isCtrl && e.Key == Key.J))
             {
-                if (count > 0) { SetSelected(Math.Min(SelectedIndex() + 1, count - 1)); e.Handled = true; }
+                if (count > 0) { bool wrapped; SetSelected(ListNav.Next(SelectedIndex(), count, out wrapped)); e.Handled = true; }
                 return;
             }
             if (e.Key == Key.Up || (isCtrl && e.Key == Key.K))
             {
-                if (count > 0) { SetSelected(Math.Max(SelectedIndex() - 1, 0)); e.Handled = true; }
+                if (count > 0) { bool wrapped; SetSelected(ListNav.Prev(SelectedIndex(), count, out wrapped)); e.Handled = true; }
                 return;
             }
             if (isCtrl && e.Key == Key.N)

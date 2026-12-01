@@ -78,8 +78,58 @@
         </Style.Triggers>
     </Style>
 
-    <!-- ============ RadioButton：胶囊化（去圆圈），选中 = 淡蓝底 + Accent 描边 + 蓝字 ============ -->
-    <Style TargetType="{x:Type RadioButton}">
+    <!-- ============ 分段开关单段 SegmentItem：两三个互斥选项并成一个控件（如「列表 | 网格」）============
+         用法：外层 Border 提供 Bg.Input 底 + 1px 描边 + Radius.Control 圆角 + Padding=2，
+         里面横排若干 RadioButton（同一 GroupName）显式引用本样式；段与段之间无缝隙，选中段是实心 Accent 药丸。
+         与隐式 RadioButton 样式的区别：不吃「淡蓝底 + 描边」，避免两段各带一圈边框显得碎。 -->
+    <Style x:Key="SegmentItem" TargetType="{x:Type RadioButton}">
+        <Setter Property="Height" Value="22"/>
+        <Setter Property="MinWidth" Value="46"/>
+        <Setter Property="Padding" Value="10,0,10,0"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Foreground" Value="{DynamicResource Text.Secondary}"/>
+        <Setter Property="FontSize" Value="{DynamicResource Font.Secondary}"/>
+        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type RadioButton}">
+                    <Border x:Name="Bd"
+                            Background="{TemplateBinding Background}"
+                            CornerRadius="5"
+                            SnapsToDevicePixels="True">
+                        <ContentPresenter Margin="{TemplateBinding Padding}"
+                                          HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                          RecognizesAccessKey="True"/>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <!-- 顺序有意义：hover 在前、选中在后 —— 选中段悬停仍是实心 Accent -->
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{DynamicResource Bg.ItemHover}"/>
+                <Setter Property="Foreground" Value="{DynamicResource Text.Primary}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+                <Setter Property="Background" Value="{DynamicResource Accent}"/>
+                <Setter Property="Foreground" Value="{DynamicResource Text.OnToast}"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Background" Value="Transparent"/>
+                <Setter Property="Foreground" Value="{DynamicResource Text.Disabled}"/>
+                <Setter Property="Cursor" Value="Arrow"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- ============ RadioButton：胶囊化（去圆圈），选中 = 淡蓝底 + Accent 描边 + 蓝字 ============ -->    <Style TargetType="{x:Type RadioButton}">
         <Setter Property="Height" Value="{DynamicResource Layout.ControlHeight}"/>
         <Setter Property="Padding" Value="{DynamicResource Layout.ChipPadding}"/>
         <Setter Property="Margin" Value="0"/>

@@ -2304,6 +2304,380 @@ namespace PyTools.Core
                 finally { try { Directory.Delete(dir, true); } catch { } }
             }));
 
+            results.Add(Test("收藏：缺文件回退空库（不抛异常）", () =>
+            {
+                var path = Path.Combine(Path.GetTempPath(), "pytools-selftest-fav-" + Guid.NewGuid().ToString("N") + ".json");
+                var favs = Favorites.Load(path);
+                if (favs.Groups.Count != 0) return "空库应无组，实际 " + favs.Groups.Count;
+                if (favs.Find("素材") != null) return "空库里不该找到组";
+                return null;
+            }));
+
+            results.Add(Test("收藏：组名校验（空 / 保留字 / 含空格 / 重名）", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    var g = favs.Create("素材");
+                    string error;
+                    if (favs.NameAvailable("", null, out error)) return "空名应被拒";
+                    if (favs.NameAvailable(Favorites.ReservedWord, null, out error)) return "保留字应被拒";
+                    if (favs.NameAvailable("我的 素材", null, out error)) return "含空格应被拒";
+                    if (favs.NameAvailable("素材", null, out error)) return "其它新名与已有组重名应被拒";
+                    if (!favs.NameAvailable("素材", g, out error)) return "自身改名（同名）应放行";
+                    if (!favs.NameAvailable("SuCai", null, out error)) return "不同名应放行";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("收藏：组名大小写不敏感，重名只认第一条", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var path = Path.Combine(dir, "collections.json");
+                    File.WriteAllText(path, "{\"groups\":[{\"name\":\"Assets\"},{\"name\":\"assets\"}]}");
+                    var favs = Favorites.Load(path);
+                    if (favs.Groups.Count != 1) return "重名组应只保留一条，实际 " + favs.Groups.Count;
+                    if (favs.Find("ASSETS") == null) return "查找应大小写不敏感";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("收藏：JSON 往返 + 顶层与组内未知键保留 + view 持久化", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var path = Path.Combine(dir, "collections.json");
+                    File.WriteAllText(path,
+                        "{\"v1Key\":1,\"groups\":[{\"name\":\"素材\",\"futureFlag\":true,\"items\":[]}]}");
+                    var favs = Favorites.Load(path);
+                    var group = favs.Find("素材");
+                    if (group == null) return "组未读入";
+                    group.View = "grid";
+                    var added = favs.AddItems(group, new[] { dir });
+                    if (added.Added != 1) return "加入条目失败 dup=" + added.Duplicates + " bad=" + added.Invalid;
+                    favs.Save();
+
+                    var text = File.ReadAllText(path);
+                    if (text.IndexOf("v1Key", StringComparison.Ordinal) < 0) return "顶层未知键丢失";
+                    if (text.IndexOf("futureFlag", StringComparison.Ordinal) < 0) return "组内未知键丢失";
+
+                    var again = Favorites.Load(path);
+                    var reloaded = again.Find("素材");
+                    if (reloaded == null) return "回读失败";
+                    if (reloaded.View != "grid") return "view 未持久化：" + reloaded.View;
+                    if (reloaded.Items.Count != 1) return "条目数回读不符 " + reloaded.Items.Count;
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("收藏：同组同路径去重（大小写不敏感）与别名缺省", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    var group = favs.Create("常用");
+                    var first = favs.AddItems(group, new[] { dir });
+                    if (first.Added != 1) return "首次加入应为 1 项";
+                    if (first.Duplicates != 0 || first.Invalid != 0) return "首次加入不该有重复/无效";
+                    var second = favs.AddItems(group, new[] { dir.ToUpperInvariant() });
+                    if (second.Added != 0) return "同路径大写应判重复";
+                    if (second.Duplicates != 1) return "重复计数不符 " + second.Duplicates;
+                    var third = favs.AddItems(group, new[] { Path.Combine(dir, "不存在-" + Guid.NewGuid().ToString("N")) });
+                    if (third.Added != 0) return "不存在路径不该加入";
+                    if (third.Invalid != 1) return "无效计数不符 " + third.Invalid;
+                    if (group.Items.Count != 1) return "去重后条目数应为 1，实际 " + group.Items.Count;
+
+                    var name = Favorites.DisplayName(group.Items[0]);
+                    var expected = Path.GetFileName(dir.TrimEnd('\\', '/'));
+                    if (name != expected) return "别名缺省应取目录名 " + expected + "，实际 " + name;
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("匹配度：档位（精确 / 前缀 / 词首 / 包含 / 不命中）", () =>
+            {
+                if (MatchScore.TierOf("weixin", "weixin") != MatchScore.Exact) return "完全相同应是 Exact 档";
+                if (MatchScore.TierOf("weixin", "WEIXIN") != MatchScore.Exact) return "档位应不区分大小写";
+                if (MatchScore.TierOf("weixin", "wei") != MatchScore.Prefix) return "开头命中应是 Prefix 档";
+                if (MatchScore.TierOf("visual studio code", "studio") != MatchScore.WordStart)
+                    return "命中词首应是 WordStart 档";
+                if (MatchScore.TierOf("weixin", "xin") != MatchScore.Contains) return "中间命中应是 Contains 档";
+                // 汉字之间没有分隔符：中文只会落到「包含」档
+                if (MatchScore.TierOf("微信电脑版", "电脑") != MatchScore.Contains) return "中文中间命中应是 Contains 档";
+                if (MatchScore.TierOf("weixin", "qq") != MatchScore.None) return "不命中应是 None 档";
+                if (MatchScore.TierOf("", "qq") != MatchScore.None) return "空文本应是 None 档";
+                return null;
+            }));
+
+            results.Add(Test("匹配度：扣分（名字 > exe 名 > 目录名，收藏类半档）", () =>
+            {
+                var appExact = MatchScore.ForApp(MatchScore.Exact, 0);
+                var appExe = MatchScore.ForApp(MatchScore.Exact, 1);
+                var appFolder = MatchScore.ForApp(MatchScore.Exact, 2);
+                var appPrefix = MatchScore.ForApp(MatchScore.Prefix, 0);
+                var favExact = MatchScore.ForFavorite(MatchScore.Exact);
+                var favPrefix = MatchScore.ForFavorite(MatchScore.Prefix);
+                if (!(appExact > appExe && appExe > appFolder)) return "同档里应 显示名 > exe 名 > 目录名";
+                if (!(appFolder > appPrefix)) return "档位应压倒扣分：目录名精确必须高于显示名前缀";
+                if (!(appExact > favExact && favExact > appPrefix))
+                    return "收藏半档没落在「应用精确」与「应用前缀」之间：appExact=" + appExact
+                           + " favExact=" + favExact + " appPrefix=" + appPrefix;
+                if (!(favPrefix > MatchScore.ForApp(MatchScore.Contains, 0)))
+                    return "组名前缀命中应压过应用仅包含命中";
+                if (MatchScore.ForApp(MatchScore.None, 0) != 0 || MatchScore.ForFavorite(MatchScore.None) != 0)
+                    return "不命中应得 0 分";
+                return null;
+            }));
+
+            results.Add(Test("匹配度：稳定排序（同分保持入池次序）", () =>
+            {
+                var appWeak = new AppEntry { Name = "弱应用" };
+                var favSame = new AppEntry { Name = "同分收藏" };
+                var appStrong = new AppEntry { Name = "强应用" };
+                var pool = new List<MatchHit>
+                {
+                    new MatchHit(appWeak, 400, MatchScore.Prefix),
+                    new MatchHit(favSame, 400, MatchScore.Exact),
+                    new MatchHit(appStrong, 500, MatchScore.Exact)
+                };
+                var sorted = MatchScore.Sort(pool);
+                if (sorted.Count != 3) return "排序后条目数不对";
+                if (sorted[0].Entry != appStrong) return "高分应排第一";
+                if (sorted[1].Entry != appWeak) return "同分时应保持入池次序（应用在前）";
+                if (sorted[2].Entry != favSame) return "同分收藏应排在其后";
+                if (MatchScore.Sort(null).Count != 0) return "空池应返回空表";
+                return null;
+            }));
+
+            results.Add(Test("收藏：入口查询（收藏 / favorites / fav）只出「浏览 + 新建」两条入口行", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    favs.Create("素材");
+                    favs.Create("文档");
+                    foreach (var query in new[] { "收藏", "favorites", "FAV", "收藏夹" })
+                    {
+                        if (!Favorites.IsEntryQuery(query)) return "入口查询未识别：" + query;
+                        var rows = Favorites.BuildPinnedRows(query, favs);
+                        if (rows.Count != 2) return query + " 应有「浏览」+「新建」两行，实际 " + rows.Count;
+                        if (!Favorites.IsKind(rows[0], Favorites.BrowseId)) return "首行应是浏览收藏夹（进专属状态）";
+                        if (!Favorites.IsKind(rows[1], Favorites.KindNew)) return "次行应是新建收藏夹";
+                    }
+                    if (Favorites.IsEntryQuery("素材")) return "组名不该被当成入口查询";
+                    if (Favorites.BuildPinnedRows("素材", favs).Count != 0) return "非入口查询不该出钉死行";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("收藏：组列表（新建行 + 全组；组名/条目命中都算，过滤词按需带入）", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    var group = favs.Create("素材");
+                    favs.AddItems(group, new[] { dir });
+                    group.Items[0].Alias = "图标包";
+                    group.Items.Add(new FavoriteItem { Path = dir + "2", Alias = "旧图标" });
+                    favs.Create("文档");
+
+                    // 空过滤：首行新建 + 两个组，声明序
+                    var all = Favorites.BuildGroupRows(favs, "");
+                    if (all.Count != 3) return "空过滤应有新建行 + 2 组，实际 " + all.Count;
+                    if (!Favorites.IsKind(all[0], Favorites.KindNew)) return "首行应是新建收藏夹";
+                    if (!Favorites.IsKind(all[1], Favorites.KindOpenGroup)) return "其后应是组行";
+
+                    // 组名命中：只带该组，且不把过滤词带进组内（否则进组一片空）
+                    var byName = Favorites.BuildGroupRows(favs, "素");
+                    if (byName.Count != 1) return "「素」应只命中 1 组，实际 " + byName.Count;
+                    if (byName[0].Args != "") return "组名命中时进组不该带过滤词，实际「" + byName[0].Args + "」";
+
+                    // 条目命中：组名里没有「图标」，但组内有 2 条命中 → 该组留下，过滤词带进组
+                    var byItem = Favorites.BuildGroupRows(favs, "图标");
+                    if (byItem.Count != 1) return "「图标」应只命中「素材」1 组，实际 " + byItem.Count;
+                    if (byItem[0].Args != "图标") return "条目命中时应把过滤词带进组，实际「" + byItem[0].Args + "」";
+                    if (Favorites.SubtitleOf(byItem[0]).IndexOf("命中 2 项", StringComparison.Ordinal) < 0)
+                        return "副标题应标出命中条数：" + Favorites.SubtitleOf(byItem[0]);
+
+                    // 组名 + 空格 + 过滤词：一步到位，只出那一行，过滤词是空格后的部分
+                    var pinnedGroup = Favorites.BuildGroupRows(favs, "素材 图标");
+                    if (pinnedGroup.Count != 1) return "「素材 图标」应只出 1 行，实际 " + pinnedGroup.Count;
+                    if (pinnedGroup[0].Args != "图标") return "空格后的过滤词未带上，实际「" + pinnedGroup[0].Args + "」";
+                    if (Favorites.BuildGroupRows(favs, "不存在 图标").Count != 0) return "空格前不是组名时不该出钉死行";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("收藏：组视图行表（条目 + 修改行 + 失效清理行）", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    var group = favs.Create("素材");
+                    favs.AddItems(group, new[] { dir });
+                    // 手工塞一条死链（AddItems 会拒掉不存在的路径，死链只可能来自「加过之后被删」）
+                    group.Items.Add(new FavoriteItem { Path = Path.Combine(dir, "已删除-" + Guid.NewGuid().ToString("N")) });
+
+                    var rows = Favorites.BuildItemRows(group, "");
+                    if (rows.Count != 4) return "应为 2 条目 + 修改行 + 清理行，实际 " + rows.Count;
+                    if (!Favorites.IsKind(rows[2], Favorites.KindEditGroup)) return "倒数第二行应是修改收藏夹";
+                    if (!Favorites.IsKind(rows[3], Favorites.KindCleanup)) return "末行应是清理失效";
+
+                    var deadRow = rows[1];
+                    if (Favorites.SubtitleOf(deadRow).IndexOf("路径不存在", StringComparison.Ordinal) < 0)
+                        return "死链行副标题应标注「路径不存在」";
+
+                    if (Favorites.BuildItemRows(group, "xyz").Count != 0) return "无匹配过滤时应不出行（也不出管理行）";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("专属状态别名：别名+空格进入（最长别名优先），整串即入口查询", () =>
+            {
+                string rest;
+                // 收藏：fav / favorites / 收藏 / 收藏夹
+                if (!Favorites.TryMatchModeAlias("fav 图标", out rest) || rest != "图标") return "「fav 图标」应进收藏态并带过滤词";
+                if (!Favorites.TryMatchModeAlias("收藏 ", out rest) || rest != "") return "「收藏 」应进收藏态、过滤词为空";
+                if (!Favorites.TryMatchModeAlias("收藏夹 素材", out rest) || rest != "素材") return "「收藏夹 素材」应进收藏态";
+                if (Favorites.TryMatchModeAlias("收藏夹", out rest)) return "不带空格不算进入专属状态";
+                if (Favorites.TryMatchModeAlias("favicon", out rest)) return "别名后必须紧跟空格";
+                if (!Favorites.IsEntryQuery("fav")) return "「fav」应是入口查询";
+
+                // 工作流：wf / workflow / 工作流
+                if (!WorkflowCatalog.TryMatchModeAlias("wf 打包", out rest) || rest != "打包") return "「wf 打包」应进工作流态";
+                if (!WorkflowCatalog.TryMatchModeAlias("workflow ", out rest)) return "「workflow 」应进工作流态";
+                if (!WorkflowCatalog.IsEntryQuery("wf")) return "「wf」应是入口查询";
+                if (WorkflowCatalog.IsEntryQuery("打包")) return "流程名不该被当成入口查询";
+                return null;
+            }));
+
+            results.Add(Test("工作流：专属状态行表（管理行 + 全部流程；有过滤则收敛且管理行收起）", () =>
+            {
+                var flows = new List<WorkflowDef>
+                {
+                    new WorkflowDef { Name = "打包发布", Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "echo hi" } } },
+                    new WorkflowDef { Name = "重装依赖", Steps = new List<WorkflowStep> { new WorkflowStep { Type = WorkflowStepType.Cmd, Command = "echo hi" } } }
+                };
+                var all = WorkflowCatalog.BuildModeRows(flows, "", pinyinEnabled: false);
+                if (all.Count != 3) return "空过滤应是管理行 + 2 流程，实际 " + all.Count;
+                if (!string.Equals(all[0].CommandId, WorkflowCatalog.ManageId, StringComparison.OrdinalIgnoreCase))
+                    return "首行应是工作流管理（直达设置页）";
+                if (!string.Equals(all[1].CommandId, "workflow-run", StringComparison.OrdinalIgnoreCase)) return "其后应是可运行的流程行";
+                if (all[1].Name != "打包发布") return "行名应直接用流程名，实际 " + all[1].Name;
+
+                var filtered = WorkflowCatalog.BuildModeRows(flows, "打包", pinyinEnabled: false);
+                if (filtered.Count != 1) return "「打包」应只留 1 条，实际 " + filtered.Count;
+                if (string.Equals(filtered[0].CommandId, WorkflowCatalog.ManageId, StringComparison.OrdinalIgnoreCase))
+                    return "有过滤词时管理行应收起（否则回车会落在管理上）";
+                return null;
+            }));
+
+            results.Add(Test("收藏：清理失效路径只删死链", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    var group = favs.Create("素材");
+                    favs.AddItems(group, new[] { dir });
+                    group.Items.Add(new FavoriteItem { Path = Path.Combine(dir, "gone") });
+                    if (group.DeadCount != 1) return "死链计数应为 1，实际 " + group.DeadCount;
+                    if (favs.CleanupDead(group) != 1) return "应清理 1 条";
+                    if (group.Items.Count != 1) return "活条目应保留";
+                    if (group.DeadCount != 0) return "清理后不该还有死链";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("收藏：条目动作表（不含「新窗口打开」）与管理行零动作", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    var group = favs.Create("素材");
+                    favs.AddItems(group, new[] { dir });
+                    var itemRow = Favorites.BuildItemRows(group, "")[0];
+                    var actions = Favorites.BuildActions(itemRow);
+                    if (actions.Count == 0) return "收藏条目应有动作";
+                    foreach (var action in actions)
+                    {
+                        if (action.Id == "open-new" || action.Title.IndexOf("新窗口", StringComparison.Ordinal) >= 0)
+                            return "收藏条目不该提供新窗口打开：" + action.Title;
+                    }
+                    if (Favorites.BuildActions(Favorites.BuildItemRows(group, "")[1]).Count != 0)
+                        return "管理行（修改收藏夹）不该有动作";
+
+                    // 组行：修改收藏夹 + （有死链时）清理——P1 的「打开常驻窗」以后插这张表
+                    var groupRow = Favorites.BuildGroupRows(favs, "")[1];
+                    var groupActions = Favorites.BuildActions(groupRow, groupDeadCount: 0);
+                    if (groupActions.Count != 1 || groupActions[0].Id != "fav-edit-group") return "组行应只有「修改收藏夹」一项";
+                    groupActions = Favorites.BuildActions(groupRow, groupDeadCount: 2);
+                    if (groupActions.Count != 2 || groupActions[1].Id != "fav-cleanup-group") return "有死链时组行应多一条清理";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("收藏：删除条目与删除组", () =>
+            {
+                var dir = TempClipDir();
+                try
+                {
+                    var favs = Favorites.Load(Path.Combine(dir, "collections.json"));
+                    var group = favs.Create("素材");
+                    favs.AddItems(group, new[] { dir });
+                    if (!favs.RemoveItem(group, dir)) return "删除条目应成功";
+                    if (group.Items.Count != 0) return "删除后应为空";
+                    if (favs.RemoveItem(group, dir)) return "重复删除应返回 false";
+                    if (!favs.Remove(group)) return "删除组应成功";
+                    if (favs.Find("素材") != null) return "删除后不该还能找到组";
+                    return null;
+                }
+                finally { TryDeleteDir(dir); }
+            }));
+
+            results.Add(Test("列表导航：上下移动在两端回环", () =>
+            {
+                bool wrapped;
+                if (ListNav.Next(0, 3, out wrapped) != 1 || wrapped) return "中间向下应正常前进";
+                if (ListNav.Next(2, 3, out wrapped) != 0 || !wrapped) return "末项向下应回到首项并标记回环";
+                if (ListNav.Prev(0, 3, out wrapped) != 2 || !wrapped) return "首项向上应跳到末项并标记回环";
+                if (ListNav.Prev(1, 3, out wrapped) != 0 || wrapped) return "中间向上应正常后退";
+                if (ListNav.Next(0, 1, out wrapped) != 0 || !wrapped) return "单项列表向下应原地并标记回环";
+                if (ListNav.Prev(0, 1, out wrapped) != 0 || !wrapped) return "单项列表向上应原地并标记回环";
+                if (ListNav.Next(0, 0, out wrapped) != -1 || wrapped) return "空列表应返回 -1";
+                if (ListNav.Prev(0, 0, out wrapped) != -1 || wrapped) return "空列表应返回 -1";
+                return null;
+            }));
+
+            results.Add(Test("收藏：默认标题取目录名 / 文件名", () =>
+            {
+                if (Favorites.NameOfPath(@"D:\assets\icons\图标包B") != "图标包B") return "目录名取值不对";
+                if (Favorites.NameOfPath(@"D:\assets\specs\设计规范.pdf") != "设计规范.pdf") return "文件名取值不对";
+                if (Favorites.NameOfPath(@"D:\assets\icons\图标包B\") != "图标包B") return "尾部分隔符应被忽略";
+                if (Favorites.NameOfPath(@"D:\") != @"D:\") return "盘符根应回退整条路径";
+                if (Favorites.DisplayName(new FavoriteItem { Path = @"D:\a\b", Alias = "别名" }) != "别名")
+                    return "别名应优先于默认标题";
+                return null;
+            }));
+
             results.Add(Test("路径条目：动作表为空（动作已摊进列表行，不再进 Ctrl+Enter 面板）", () =>
             {
                 var entry = new AppEntry

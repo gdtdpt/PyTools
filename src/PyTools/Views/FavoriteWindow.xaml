@@ -1,0 +1,248 @@
+<Window x:Class="PyTools.Views.FavoriteWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="收藏夹"
+        Width="470" SizeToContent="Height" MaxHeight="640"
+        WindowStyle="None" ResizeMode="NoResize"
+        Topmost="True" ShowInTaskbar="False"
+        AllowDrop="True" DragOver="OnDragOver" DragLeave="OnDragLeave" Drop="OnDrop"
+        Background="{DynamicResource Bg.Window}"
+        BorderBrush="{DynamicResource Border.Window}" BorderThickness="1"
+        PreviewKeyDown="OnPreviewKeyDown">
+    <!--
+      收藏夹配置窗（2026-12-01，2.4.0 P0）：复刻 WorkflowRunWindow 的窗壳口径（470 宽 / SizeToContent /
+      置顶 / 不占任务栏 / 无边框可拖拽）。草稿-保存模型：所有编辑只动内存副本，
+      点「保存」才写回 collections.json；「取消」/Esc 丢弃，不碰库。
+    -->
+    <Border CornerRadius="{DynamicResource Radius.Window}" Background="Transparent">
+        <Grid Margin="1">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- 标题栏：可拖拽 + 关闭 -->
+            <Grid Grid.Row="0" Background="{DynamicResource Bg.Input}"
+                  MouseLeftButtonDown="OnDragMoveArea">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Margin="14,10,0,10">
+                    <TextBlock x:Name="TitleText" Text="新建收藏夹" FontSize="14" FontWeight="SemiBold"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource Text.Primary}"/>
+                    <TextBlock x:Name="CountText" Text="" FontSize="12" Margin="10,0,0,0"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource Text.Secondary}"/>
+                </StackPanel>
+                <Button Grid.Column="1" Content="✕" Click="OnCancelClick" Cursor="Hand"
+                        Height="22" Padding="6,0" Margin="0,0,10,0"
+                        Background="Transparent" BorderThickness="0"
+                        Foreground="{DynamicResource Text.Secondary}"
+                        VerticalAlignment="Center"/>
+            </Grid>
+
+            <!-- 名称 + 收藏窗显示形式（分段开关：列表 | 网格，二选一合体成一个控件） -->
+            <Grid Grid.Row="1" Margin="14,12,14,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="名称" VerticalAlignment="Center"
+                           FontSize="{DynamicResource Font.Secondary}"
+                           Foreground="{DynamicResource Text.Secondary}"/>
+                <TextBox Grid.Column="1" x:Name="NameBox" Height="28" Margin="10,0,12,0"
+                         Padding="8,0" VerticalContentAlignment="Center"
+                         FontSize="{DynamicResource Font.Base}"
+                         TextChanged="OnNameChanged"/>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center"
+                            ToolTip="收藏窗口的显示形式（主搜索里始终为行式列表）">
+                    <TextBlock Text="收藏窗" VerticalAlignment="Center" Margin="0,0,8,0"
+                               FontSize="{DynamicResource Font.Secondary}"
+                               Foreground="{DynamicResource Text.Secondary}"/>
+                    <Border Background="{DynamicResource Bg.Input}"
+                            BorderBrush="{DynamicResource Border.Input}"
+                            BorderThickness="1"
+                            CornerRadius="{DynamicResource Radius.Control}"
+                            Padding="2">
+                        <StackPanel Orientation="Horizontal">
+                            <RadioButton x:Name="ViewList" Content="列表" GroupName="View" IsChecked="True"
+                                         Style="{StaticResource SegmentItem}" Checked="OnViewChanged"/>
+                            <RadioButton x:Name="ViewGrid" Content="网格" GroupName="View"
+                                         Style="{StaticResource SegmentItem}" Checked="OnViewChanged"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Grid>
+
+            <!-- 条目区：拖放目标 + 两行行式（图标 / 标题 / 路径）。
+                 标题默认就是目录名或文件名，点一下原地变输入框改别名（2026-12-01 用户口径）：
+                 Enter 或失焦保存、留空回落默认名、Esc 撤销本次修改。 -->
+            <Grid Grid.Row="2" Margin="14,10,14,0">
+                <Border x:Name="ListBorder" MaxHeight="300" MinHeight="96"
+                        Background="{DynamicResource Bg.Input}"
+                        BorderBrush="{DynamicResource Border.Input}"
+                        BorderThickness="1"
+                        CornerRadius="{DynamicResource Radius.Control}">
+                    <Grid>
+                        <ListBox x:Name="ItemList" Background="Transparent" BorderThickness="0"
+                                 Padding="2" MaxHeight="298"
+                                 HorizontalContentAlignment="Stretch"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 ScrollViewer.VerticalScrollBarVisibility="Auto">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Padding" Value="0"/>
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <!-- 改名收尾后焦点会落回行上：去掉虚线焦点框（与全局样式口径一致） -->
+                                    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <Border x:Name="Bd" Background="Transparent"
+                                                        CornerRadius="4" Padding="0" SnapsToDevicePixels="True">
+                                                    <ContentPresenter/>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="Bd" Property="Background"
+                                                                Value="{DynamicResource Bg.ItemHover}"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsSelected" Value="True">
+                                                        <Setter TargetName="Bd" Property="Background"
+                                                                Value="{DynamicResource Bg.ItemSelected}"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Height="44" Margin="2,1">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="30"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <!-- 图标：目录出文件夹图标、文件按真实图标（exe/lnk 读自身） -->
+                                        <Image Grid.Column="0" Source="{Binding Icon}"
+                                               Width="24" Height="24" VerticalAlignment="Center"
+                                               RenderOptions.BitmapScalingMode="HighQuality">
+                                            <Image.Style>
+                                                <Style TargetType="Image">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Dead}" Value="True">
+                                                            <Setter Property="Opacity" Value="0.45"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Image.Style>
+                                        </Image>
+                                        <Grid Grid.Column="1" Margin="8,0,8,0" VerticalAlignment="Center">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
+                                            <!-- 标题行：文本 / 输入框互斥（Editing 切换） -->
+                                            <Grid Grid.Row="0">
+                                                <TextBlock Text="{Binding Title}"
+                                                           FontSize="{DynamicResource Font.Base}"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           Cursor="Hand"
+                                                           ToolTip="点击修改名称"
+                                                           MouseLeftButtonDown="OnTitleClick"
+                                                           Visibility="{Binding TitleVisible}">
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="TextBlock">
+                                                            <Setter Property="Foreground" Value="{DynamicResource Text.Primary}"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding Dead}" Value="True">
+                                                                    <Setter Property="Foreground" Value="{DynamicResource Text.Disabled}"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                                <TextBox Text="{Binding EditText, UpdateSourceTrigger=PropertyChanged}"
+                                                         Height="24" Padding="6,0"
+                                                         VerticalContentAlignment="Center"
+                                                         FontSize="{DynamicResource Font.Base}"
+                                                         Visibility="{Binding EditorVisible}"
+                                                         IsVisibleChanged="OnAliasVisibleChanged"
+                                                         KeyDown="OnAliasKeyDown"
+                                                         LostFocus="OnAliasLostFocus"/>
+                                            </Grid>
+                                            <TextBlock Grid.Row="1" Text="{Binding PathText}"
+                                                       Margin="0,1,0,0"
+                                                       FontSize="{DynamicResource Font.Secondary}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding Path}">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{DynamicResource Text.Secondary}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Dead}" Value="True">
+                                                                <Setter Property="Foreground" Value="{DynamicResource Text.Error}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Grid>
+                                        <Button Grid.Column="2" Content="✕" Tag="{Binding}"
+                                                Click="OnRemoveClick" Height="22" Padding="6,0"
+                                                Margin="0,0,4,0" VerticalAlignment="Center"
+                                                Background="Transparent" BorderThickness="0"
+                                                Foreground="{DynamicResource Text.Secondary}"
+                                                ToolTip="从收藏夹移除"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="EmptyHint"
+                                   Text="把文件或文件夹拖到这里&#x0a;只建立索引，不会移动真实文件"
+                                   TextAlignment="Center"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   FontSize="{DynamicResource Font.Secondary}"
+                                   Foreground="{DynamicResource Text.Placeholder}"
+                                   IsHitTestVisible="False"/>
+                    </Grid>
+                </Border>
+                <!-- 拖拽经过时的高亮框（不挡命中测试） -->
+                <Border x:Name="DropHighlighter"
+                        BorderBrush="{DynamicResource Accent}" BorderThickness="1.5"
+                        CornerRadius="{DynamicResource Radius.Control}"
+                        Background="#141D9E75"
+                        Visibility="Collapsed" IsHitTestVisible="False"/>
+            </Grid>
+
+            <!-- 底部：提示 + 校验错误 + 按钮 -->
+            <Grid Grid.Row="3" Margin="14,10,14,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock x:Name="HintText" Text="拖入文件或文件夹建立索引；点标题可改名"
+                               FontSize="{DynamicResource Font.Secondary}"
+                               Foreground="{DynamicResource Text.Secondary}"/>
+                    <TextBlock x:Name="ErrorText" Text="" Margin="0,3,0,0"
+                               FontSize="{DynamicResource Font.Secondary}"
+                               Foreground="{DynamicResource Text.Error}"
+                               TextWrapping="Wrap" Visibility="Collapsed"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="取消" Click="OnCancelClick" Margin="0,0,8,0" MinWidth="64"/>
+                    <Button Content="保存" Click="OnSaveClick" MinWidth="64"
+                            Style="{StaticResource AccentButton}"/>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

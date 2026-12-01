@@ -88,11 +88,13 @@
                     </ListBox.ItemContainerStyle>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Grid Height="{DynamicResource Layout.ItemHeight}" Background="Transparent">
+                            <Grid Height="{DynamicResource Layout.ItemHeight}" Background="Transparent"
+                                  Opacity="{Binding RowOpacity}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="26"/>
                                     <ColumnDefinition Width="32"/>
                                     <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <!-- 角标：锚定可视区（数字不随列表滚动），滚动后对可见行重编号 -->
                                 <TextBlock Grid.Column="0"
@@ -140,6 +142,20 @@
                                                TextTrimming="CharacterEllipsis"
                                                Margin="0,1,0,0"/>
                                 </StackPanel>
+                                <!-- 来源标签：无前缀全局搜索时收藏条目显示所属组名（应用行无此标签） -->
+                                <Border Grid.Column="3"
+                                        VerticalAlignment="Center"
+                                        Margin="0,0,12,0"
+                                        Background="{DynamicResource Bg.ItemHover}"
+                                        BorderBrush="{DynamicResource Border.Input}"
+                                        BorderThickness="1"
+                                        CornerRadius="3"
+                                        Padding="5,1"
+                                        Visibility="{Binding GroupTagVisible}">
+                                    <TextBlock Text="{Binding GroupTag}"
+                                               FontSize="{DynamicResource Font.Secondary}"
+                                               Foreground="{DynamicResource Text.Secondary}"/>
+                                </Border>
                             </Grid>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -212,6 +228,14 @@
                                        Foreground="{DynamicResource Text.Secondary}"
                                        FontSize="{DynamicResource Font.Secondary}"/>
                         </Border>
+                        <!-- 循环提示（↑/↓ 到头回环时露 1.6 秒）：放提示条而不是 toast，
+                             免得盖住刚跳到的首/末行（2026-12-01） -->
+                        <TextBlock x:Name="WrapHint" Text=""
+                                   VerticalAlignment="Center"
+                                   Margin="12,0,0,0"
+                                   Foreground="{DynamicResource Accent}"
+                                   FontSize="{DynamicResource Font.Secondary}"
+                                   Visibility="Collapsed"/>
                     </StackPanel>
                     <StackPanel x:Name="ActionsHint"
                                 Grid.Column="1"

@@ -643,6 +643,93 @@ namespace PyTools.Core
             return string.Join(" · ", parts);
         }
 
+        /// <summary>
+        /// 工作流专属状态的别名（别名 + 空格进入；整串则主搜索出入口行）。
+        /// `wf` 是短口令；`workflow` / `工作流` 沿用内置命令原有的说法。
+        /// </summary>
+        public static readonly string[] ModeAliases = { "wf", "workflow", "工作流" };
+
+        /// <summary>进入专属状态的行（CommandId 由 App 路由到 EnterWorkflowMode）。</summary>
+        public const string BrowseId = "workflow-browse";
+
+        /// <summary>管理行复用内置命令的路由（直达设置「工作流」页）。</summary>
+        public const string ManageId = "workflow";
+
+        /// <summary>整串就是别名：主搜索出「浏览 + 管理」两条入口行。</summary>
+        public static bool IsEntryQuery(string query)
+        {
+            return ModeAlias.IsExact(query ?? "", ModeAliases);
+        }
+
+        /// <summary>别名 + 空格：进入专属状态，返回过滤词。</summary>
+        public static bool TryMatchModeAlias(string text, out string filter)
+        {
+            return ModeAlias.TryMatch(text ?? "", ModeAliases, out filter);
+        }
+
+        /// <summary>主搜索入口行：浏览工作流（N 个）。</summary>
+        public static AppEntry BuildBrowseRow(List<WorkflowDef> workflows)
+        {
+            var count = 0;
+            if (workflows != null)
+                foreach (var def in workflows) if (def != null && def.IsValid()) count++;
+            return new AppEntry
+            {
+                Name = "浏览工作流（" + count + " 个）",
+                TargetPath = "输入工作流名过滤，回车直接运行",
+                IsCommand = true,
+                CommandId = BrowseId,
+                IconKey = "Icon.Workflow"
+            };
+        }
+
+        /// <summary>专属状态的管理行：直达设置「工作流」页（与内置命令 workflow 同一路由）。</summary>
+        public static AppEntry BuildManageRow()
+        {
+            return new AppEntry
+            {
+                Name = "工作流管理…",
+                TargetPath = "编辑工作流与启用搜索条目（直达设置「工作流」页）",
+                IsCommand = true,
+                CommandId = ManageId,
+                IconKey = "Icon.Workflow"
+            };
+        }
+
+        /// <summary>
+        /// 专属状态的行表：空过滤 → 管理行 + 全部工作流；有过滤 → 只留命中的工作流
+        /// （此时管理行收起，否则 `wf 打包` 回车会落在「工作流管理」上）。
+        /// 行名直接用流程名，不再套「运行工作流「X」」——状态里没有歧义。
+        /// </summary>
+        public static List<AppEntry> BuildModeRows(List<WorkflowDef> workflows, string filter, bool pinyinEnabled)
+        {
+            var rows = new List<AppEntry>();
+            if (workflows == null) return rows;
+            var text = (filter ?? "").Trim();
+            if (text.Length == 0)
+            {
+                rows.Add(BuildManageRow());
+                foreach (var def in workflows)
+                    if (def != null && def.IsValid()) rows.Add(RunRow(def));
+                return rows;
+            }
+            foreach (var def in Match(workflows, text, pinyinEnabled)) rows.Add(RunRow(def));
+            return rows;
+        }
+
+        private static AppEntry RunRow(WorkflowDef def)
+        {
+            return new AppEntry
+            {
+                Name = def.Name,
+                TargetPath = Summarize(def),
+                IsCommand = true,
+                CommandId = "workflow-run",
+                CommandArg = def.Name,
+                IconKey = "Icon.Workflow"
+            };
+        }
+
         public static List<AppEntry> BuildEntries(List<WorkflowDef> workflows, string query)
         {
             return BuildEntries(workflows, query, pinyinEnabled: true);

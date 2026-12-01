@@ -74,44 +74,44 @@ namespace PyTools.Core
         }
 
         /// <summary>
-        /// 过滤打分：精确词 rank*10，前缀 rank*10+1，包含 rank*10+2（关键词与首字母串同权）。
+        /// 过滤打分（2026-12-01 改为按分排序）：档位见 <see cref="MatchScore"/>——
+        /// 显示名精确 &gt; exe 名精确 &gt; 目录名精确 &gt; 显示名前缀 &gt; … &gt; 包含。
+        /// 同分按名字（文化序），保证同一档里的多个应用不会每次键入都换位。
         /// 与 v1 一致：空查询返回空列表（呼出时只有搜索框）。
         /// </summary>
-        public List<AppEntry> Filter(string query)
+        public List<MatchHit> Filter(string query)
         {
             var q = (query ?? "").Trim().ToLowerInvariant();
-            var result = new List<AppEntry>();
+            var result = new List<MatchHit>();
             if (q.Length == 0) return result;
             var useInitials = PinyinEnabled;
             foreach (var entry in _apps)
             {
-                int best = int.MaxValue;
+                int best = 0;
+                int bestTier = 0;
                 for (var rank = 0; rank < entry.Keywords.Count; rank++)
                 {
-                    var term = entry.Keywords[rank];
-                    var score = ScoreTerm(term, q, rank);
-                    if (score < best) best = score;
+                    var tier = MatchScore.TierOfLower(entry.Keywords[rank], q);
+                    var score = MatchScore.ForApp(tier, rank);
+                    if (score > best) { best = score; bestTier = tier; }
                 }
                 if (useInitials)
                 {
                     foreach (var term in entry.Initials)
                     {
-                        var score = ScoreTerm(term, q, 1); // 首字母串视同 targetName 档
-                        if (score < best) best = score;
+                        var tier = MatchScore.TierOfLower(term, q);
+                        var score = MatchScore.ForInitials(tier); // 首字母串视同 exe 名档
+                        if (score > best) { best = score; bestTier = tier; }
                     }
                 }
-                if (best < int.MaxValue) result.Add(entry);
+                if (best > 0) result.Add(new MatchHit(entry, best, bestTier));
             }
-            result.Sort(delegate(AppEntry a, AppEntry b) { return string.Compare(a.Name, b.Name, StringComparison.CurrentCulture); });
+            result.Sort(delegate(MatchHit a, MatchHit b)
+            {
+                var byScore = b.Score.CompareTo(a.Score);
+                return byScore != 0 ? byScore : string.Compare(a.Entry.Name, b.Entry.Name, StringComparison.CurrentCulture);
+            });
             return result;
-        }
-
-        private static int ScoreTerm(string term, string query, int rank)
-        {
-            if (term == query) return rank * 10;
-            if (term.StartsWith(query, StringComparison.Ordinal)) return rank * 10 + 1;
-            if (term.Contains(query)) return rank * 10 + 2;
-            return int.MaxValue;
         }
     }
 }

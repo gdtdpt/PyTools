@@ -24,15 +24,42 @@ namespace PyTools.Views
         public AppEntry Entry;
         public string Name { get { return Entry.Name; } }
 
-        /// <summary>副标题：路径条目走「目标路径（可能带路径不存在标注）」，其余仍为 TargetPath ?? Path。</summary>
+        /// <summary>副标题：路径条目走「目标路径（可能带路径不存在标注）」，收藏条目同理，其余仍为 TargetPath ?? Path。</summary>
         public string PathText
         {
             get
             {
                 if (PathQuery.IsPathEntry(Entry)) return PathQuery.SubtitleOf(Entry);
+                if (Favorites.IsFavEntry(Entry)) return Favorites.SubtitleOf(Entry);
                 return string.IsNullOrEmpty(Entry.TargetPath) ? Entry.Path : Entry.TargetPath;
             }
         }
+
+        /// <summary>行右侧来源标签：收藏条目显示所属组名（无前缀全局搜索时用于区分应用行）。</summary>
+        public string GroupTag
+        {
+            get
+            {
+                if (!Favorites.IsKind(Entry, Favorites.KindItem)) return "";
+                return Entry.GroupName ?? "";
+            }
+        }
+
+        public Visibility GroupTagVisible
+        {
+            get { return GroupTag.Length > 0 && !HideGroupTag ? Visibility.Visible : Visibility.Collapsed; }
+        }
+
+        /// <summary>组视图内隐藏来源标签（已经在「收藏夹 · 素材」里了，再标组名是冗余）。</summary>
+        public bool HideGroupTag;
+
+        /// <summary>失效条目（仅收藏条目）：整行置灰，不弹窗不打断。</summary>
+        public bool IsDeadLink
+        {
+            get { return Favorites.IsKind(Entry, Favorites.KindItem) && !Favorites.Exists(Entry.Path); }
+        }
+
+        public double RowOpacity { get { return IsDeadLink ? 0.45 : 1.0; } }
 
         /// <summary>内置工具矢量图标（按 IconKey 从应用资源取 Themes/Icons.xaml 的 Geometry；一次性，不变化）。</summary>
         public Geometry IconGeometry
@@ -100,6 +127,8 @@ namespace PyTools.Views
             InitializeComponent();
             _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2500) };
             _toastTimer.Tick += delegate { Toast.Visibility = Visibility.Collapsed; _toastTimer.Stop(); };
+            _wrapTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
+            _wrapTimer.Tick += delegate { WrapHint.Visibility = Visibility.Collapsed; _wrapTimer.Stop(); };
             _focusRetry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
             _focusRetry.Tick += delegate { FocusSearchTick(); };
             PreviewTextInput += OnViewPreviewTextInput; // 焦点未就绪期缓冲键入（2026-11-27 呼出吃字）
@@ -124,6 +153,9 @@ namespace PyTools.Views
 
         /// <summary>工作流清单提供者（App 注入，返回缓存清单；工作流功能 2026-11-25）。</summary>
         public Func<List<WorkflowDef>> WorkflowProvider { get; set; }
+
+        /// <summary>收藏数据（App 注入；保存后由 App 调 OnFavoritesChanged 刷新）。</summary>
+        public Favorites Favs { get; set; }
 
         public event Action<AppEntry> LaunchRequested;
 
@@ -189,9 +221,13 @@ namespace PyTools.Views
         {
             _toastTimer.Stop();
             Toast.Visibility = Visibility.Collapsed;
+            _wrapTimer.Stop();
+            WrapHint.Visibility = Visibility.Collapsed;
             ExitActionModeInternal();
             ExitToolListModeInternal();
             ExitSearchModeInternal(false);
+            if (_listMode != SummonListMode.None) ExitModeListInternal();
+            if (_favGroup != null) ExitFavoriteGroupInternal();
             _pendingKeys.Clear(); // 呼出重置：丢弃未注入的缓冲字符（视图切换期间可能残留）
             SearchBox.Text = "";
             SetListVisible(false);
@@ -265,6 +301,236 @@ namespace PyTools.Views
             SetListVisible(true);
         }
 
+        // ---- 收藏夹组视图（2026-12-01，2.4.0 P0）----
+        //
+        // 进入方式：主搜索出现「打开收藏夹「素材」」行 → ↵（组名已在前面输入过，等于二段式确认）。
+        // 组内：单击或 ↵ 打开（目录→资源管理器 / 文件→默认程序），Ctrl+↵ 出动作面板；
+        // 列表末尾恒有「修改收藏夹…」行（打开配置窗），有死链时多一条「清理 N 项失效路径」。
+        // 显示形式按组的 view 字段切换 list / grid，两套模板都在 XAML 资源里。
+
+        // ---- 专属列表态（2026-12-01，2.4.0 P0.3）：收藏与工作流退场主搜索 ----
+        //
+        // 主搜索只留应用 / 路径 / 命令 / URL；收藏与工作流的每一行不再混进结果（会串味、也压排名）。
+        // 进入：输入「别名 + 空格」（fav␣ / 收藏␣ / wf␣ / 工作流␣）——与引擎别名同款语义，
+        // 或回车主搜索里的入口行（浏览收藏夹 / 浏览工作流 / 工作流管理）。
+        // 层级：主搜索 → 清单（组列表 / 流程列表）→ 收藏夹条目列表；Esc 逐层退回。
+
+        private SummonListMode _listMode;
+
+        private enum SummonListMode { None, Favorites, Workflows }
+
+        /// <summary>当前是否处在收藏 / 工作流的清单态（不等于组视图：组视图另由 _favGroup 标记）。</summary>
+        public bool InModeList { get { return _listMode != SummonListMode.None; } }
+
+        public void EnterFavoritesMode(string filter) { EnterModeList(SummonListMode.Favorites, filter); }
+
+        public void EnterWorkflowsMode(string filter) { EnterModeList(SummonListMode.Workflows, filter); }
+
+        private void EnterModeList(SummonListMode mode, string filter)
+        {
+            ExitToolListModeInternal();
+            ExitSearchModeInternal(false);
+            _listMode = SummonListMode.None; // 先复位：ExitFavoriteGroupInternal 会按当前模式决定退到哪一层
+            if (_favGroup != null) ExitFavoriteGroupInternal();
+            _listMode = mode;
+            ApplyModeChrome();
+            _suppressAliasTrigger = true;
+            try
+            {
+                SearchBox.Text = filter ?? "";
+                SearchBox.CaretIndex = SearchBox.Text.Length;
+            }
+            finally { _suppressAliasTrigger = false; }
+            RefreshModeList();
+            RequestSearchFocus(6);
+        }
+
+        /// <summary>Esc 由 App 转问：清单态退回普通搜索。返回是否已消费。</summary>
+        public bool TryExitModeList()
+        {
+            if (_listMode == SummonListMode.None) return false;
+            ExitModeListInternal();
+            return true;
+        }
+
+        private void ExitModeListInternal()
+        {
+            if (_listMode == SummonListMode.None) return;
+            _listMode = SummonListMode.None;
+            PART_Placeholder.Text = "搜索应用…";
+            ModeBadge.Visibility = Visibility.Collapsed;
+            _suppressAliasTrigger = true;
+            try { SearchBox.Text = ""; } finally { _suppressAliasTrigger = false; }
+            SetListVisible(false);
+        }
+
+        private void ApplyModeChrome()
+        {
+            if (_listMode == SummonListMode.Favorites)
+            {
+                PART_Placeholder.Text = "过滤收藏夹…";
+                ModeBadge.Visibility = Visibility.Visible;
+                ModeBadgeText.Text = "收藏夹";
+            }
+            else if (_listMode == SummonListMode.Workflows)
+            {
+                PART_Placeholder.Text = "过滤工作流…";
+                ModeBadge.Visibility = Visibility.Visible;
+                ModeBadgeText.Text = "工作流";
+            }
+        }
+
+        /// <summary>清单态行表：收藏 → 新建行 + 组（可过滤）；工作流 → 管理行 + 流程（可过滤）。</summary>
+        private void RefreshModeList()
+        {
+            if (_listMode == SummonListMode.None) return;
+            _generation++; // 作废在途的普通搜索结果
+            var query = SearchBox.Text;
+            _renderedQuery = query;
+
+            List<AppEntry> rows;
+            if (_listMode == SummonListMode.Favorites)
+            {
+                rows = Favorites.BuildGroupRows(Favs, query);
+            }
+            else
+            {
+                List<WorkflowDef> workflows;
+                List<WebSearchEngine> engines;
+                string defaultEngine;
+                bool pinyinEnabled;
+                CaptureFilterInputs(out workflows, out engines, out defaultEngine, out pinyinEnabled);
+                rows = WorkflowCatalog.BuildModeRows(workflows, query, pinyinEnabled);
+            }
+
+            _items.Clear();
+            foreach (var entry in rows) _items.Add(new ItemVM { Entry = entry });
+            PART_List.ItemsSource = null;
+            PART_List.ItemsSource = _items;
+            SetSelected(_items.Count > 0 ? 0 : -1, scrollIntoView: false);
+            UpdateBadges(FirstVisibleIndex());
+
+            var emptyFavorites = Favs == null || Favs.Groups.Count == 0;
+            EmptyHint.Text = _listMode == SummonListMode.Favorites
+                ? (emptyFavorites ? "还没有收藏夹 — 用「新建收藏夹」建一个，再把文件拖进去" : "无匹配收藏夹")
+                : "无匹配工作流";
+            EmptyHint.Visibility = _items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            SetListVisible(true);
+
+            foreach (var vm in _items) if (vm.Icon == null) vm.Icon = FavoriteIcon(vm.Entry);
+        }
+
+        private FavoriteGroup _favGroup;
+
+        /// <summary>当前所在的收藏夹（null = 普通搜索态）。</summary>
+        public FavoriteGroup CurrentFavoriteGroup { get { return _favGroup; } }
+
+        /// <summary>进入收藏夹组视图（filter 可带入，实现「素材 图标」一步到位）。</summary>
+        public void EnterFavoriteGroup(FavoriteGroup group, string filter)
+        {
+            if (group == null) return;
+            Logger.Info("fav enter begin " + group.Name);
+            ExitToolListModeInternal();
+            ExitSearchModeInternal(false);
+            _favGroup = group;
+            PART_Placeholder.Text = "过滤「" + group.Name + "」…";
+            ModeBadge.Visibility = Visibility.Visible;
+            ModeBadgeText.Text = "收藏夹 · " + group.Name;
+            _suppressAliasTrigger = true;
+            try { SearchBox.Text = filter ?? ""; } finally { _suppressAliasTrigger = false; }
+            RefreshFavoriteGroup();
+            RequestSearchFocus(6);
+            Logger.Info("fav enter done " + group.Name + " rows=" + _items.Count);
+        }
+
+        /// <summary>Esc 由 App 转问：组视图先退回普通搜索态。返回是否已消费。</summary>
+        public bool TryExitFavoriteGroup()
+        {
+            if (_favGroup == null) return false;
+            ExitFavoriteGroupInternal();
+            return true;
+        }
+
+        public void ExitFavoriteGroup()
+        {
+            if (_favGroup != null) ExitFavoriteGroupInternal();
+        }
+
+        private void ExitFavoriteGroupInternal()
+        {
+            _favGroup = null;
+            if (_listMode == SummonListMode.Favorites)
+            {
+                // 从组列表进来的：Esc 退回组列表（不是退回空搜索框）
+                ApplyModeChrome();
+                _suppressAliasTrigger = true;
+                try { SearchBox.Text = ""; } finally { _suppressAliasTrigger = false; }
+                RefreshModeList();
+                return;
+            }
+            PART_Placeholder.Text = "搜索应用…";
+            ModeBadge.Visibility = Visibility.Collapsed;
+            _suppressAliasTrigger = true;
+            try { SearchBox.Text = ""; } finally { _suppressAliasTrigger = false; }
+            SetListVisible(false);
+        }
+
+        /// <summary>收藏数据变更（配置窗保存 / 清理死链）后由 App 通知刷新。</summary>
+        public void OnFavoritesChanged()
+        {
+            if (_favGroup != null)
+            {
+                var again = Favs != null ? Favs.Find(_favGroup.Name) : null;
+                if (again == null) { ExitFavoriteGroupInternal(); return; }
+                _favGroup = again;
+                ModeBadgeText.Text = "收藏夹 · " + again.Name;
+                RefreshFavoriteGroup();
+                return;
+            }
+            if (_listMode == SummonListMode.Favorites) { RefreshModeList(); return; } // 清单态：组的增删要立刻反映
+            if (IsVisible) RefreshResults();
+        }
+
+        private void RefreshFavoriteGroup()
+        {
+            if (_favGroup == null) return;
+            _generation++; // 作废在途的普通搜索结果
+            var query = SearchBox.Text;
+            _renderedQuery = query;
+            var rows = Favorites.BuildItemRows(_favGroup, query);
+            _items.Clear();
+            foreach (var entry in rows) _items.Add(new ItemVM { Entry = entry, HideGroupTag = true });
+            PART_List.ItemsSource = null;
+            PART_List.ItemsSource = _items;
+            SetSelected(_items.Count > 0 ? 0 : -1, scrollIntoView: false);
+            UpdateBadges(FirstVisibleIndex());
+
+            EmptyHint.Text = _favGroup.Items.Count == 0 ? "收藏夹是空的 — 选「修改收藏夹」把文件拖进来" : "无匹配条目";
+            EmptyHint.Visibility = _items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            SetListVisible(true);
+
+            // 图标：收藏条目一律同步取（同路径行——IconCache 的 in-flight 竞争会让首屏图标空着）
+            foreach (var vm in _items)
+            {
+                if (vm.Icon != null) continue;
+                vm.Icon = FavoriteIcon(vm.Entry);
+            }
+        }
+
+        /// <summary>收藏条目图标：目录取文件夹图标，存在的文件按真实路径取 32×32；失效条目返回 null（走首字头像）。</summary>
+        private static ImageSource FavoriteIcon(AppEntry entry)
+        {
+            if (!Favorites.IsKind(entry, Favorites.KindItem)) return null;
+            var path = entry.Path;
+            try
+            {
+                if (Directory.Exists(path)) return FileIcons.Folder();
+                if (File.Exists(path)) return FileIcons.ForFileLarge(path);
+            }
+            catch { }
+            return null;
+        }
+
         // ---- 引擎别名前缀态（2026-11-19）：输入「别名 + 空格」进入，回车直接开浏览器 ----
 
         /// <summary>输入变化统一入口：先试别名前缀，再走普通搜索/工具列表。</summary>
@@ -277,6 +543,16 @@ namespace PyTools.Views
 
         private void OnSearchTextChangedCore()
         {
+            if (_favGroup != null) { RefreshResults(); return; } // 组视图：组内过滤量小，同步刷新
+            if (_listMode != SummonListMode.None) { RefreshModeList(); return; } // 清单态：过滤量同样小
+            if (!_suppressAliasTrigger && !_searchMode && !_toolListMode && !_actionMode)
+            {
+                // 收藏 / 工作流专属状态（2026-12-01）：与引擎别名同款——「别名 + 空格」即进入。
+                // 先于引擎判定：两边别名不相交，但先判能少走一次引擎表遍历。
+                string modeRest;
+                if (Favorites.TryMatchModeAlias(SearchBox.Text, out modeRest)) { EnterFavoritesMode(modeRest); return; }
+                if (WorkflowCatalog.TryMatchModeAlias(SearchBox.Text, out modeRest)) { EnterWorkflowsMode(modeRest); return; }
+            }
             if (!_suppressAliasTrigger && !_searchMode && !_toolListMode && !_actionMode
                 && Config != null && Config.WebSearchEnabled)
             {
@@ -308,7 +584,7 @@ namespace PyTools.Views
         private void EnsureResultsFresh()
         {
             if (_actionMode || _toolListMode || _searchMode) return;
-            if (_renderedQuery == SearchBox.Text) return;
+            if (_favGroup != null || _listMode != SummonListMode.None || _renderedQuery == SearchBox.Text) return;
             RefreshResults(); // 同步补算；代号 ++ 会作废在途的后台结果
         }
 
@@ -404,6 +680,20 @@ namespace PyTools.Views
             _toastTimer.Start();
         }
 
+        private readonly DispatcherTimer _wrapTimer;   // 循环提示的自愈收起（1.6 秒）
+
+        /// <summary>
+        /// 上下键循环到列表另一端时的提示（2026-12-01 用户口径：循环要有反馈）。
+        /// 用提示条上的临时文字而不是 toast——toast 浮在列表下缘，正好盖住刚跳到的首/末行。
+        /// </summary>
+        private void ShowWrapNotice(bool atTop)
+        {
+            WrapHint.Text = atTop ? "已循环到开头" : "已循环到末尾";
+            WrapHint.Visibility = Visibility.Visible;
+            _wrapTimer.Stop();
+            _wrapTimer.Start();
+        }
+
         /// <summary>索引整体替换（重扫完成）时刷新当前结果。</summary>
         public void OnAppsReplaced()
         {
@@ -423,6 +713,8 @@ namespace PyTools.Views
             if (_actionMode) return; // 动作面板开启期间不重刷结果列表（面板内有独立过滤）
             if (_toolListMode) { RefreshToolList(); return; } // 工具列表模式：独立数据源与空态文案
             if (_searchMode) { SetListVisible(false); return; } // 引擎前缀态：不出列表，提示条由 UpdateHintBar 接管
+            if (_favGroup != null) { RefreshFavoriteGroup(); return; } // 收藏夹组视图：独立数据源
+            if (_listMode != SummonListMode.None) { RefreshModeList(); return; } // 收藏 / 工作流清单态
             var query = SearchBox.Text;
             if (string.IsNullOrWhiteSpace(query))
             {
@@ -436,7 +728,7 @@ namespace PyTools.Views
             string defaultEngine;
             bool pinyinEnabled;
             CaptureFilterInputs(out workflows, out engines, out defaultEngine, out pinyinEnabled);
-            ApplyResults(_generation, query, ComputeResults(query, Index, workflows, engines, defaultEngine, pinyinEnabled));
+            ApplyResults(_generation, query, ComputeResults(query, Index, workflows, engines, defaultEngine, pinyinEnabled, Favs));
         }
 
         /// <summary>
@@ -459,7 +751,7 @@ namespace PyTools.Views
             {
                 List<AppEntry> computed = null;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                try { computed = ComputeResults(query, index, workflows, engines, defaultEngine, pinyinEnabled); }
+                try { computed = ComputeResults(query, index, workflows, engines, defaultEngine, pinyinEnabled, Favs); }
                 catch (Exception ex) { Logger.Error("async filter failed: " + ex.Message); }
                 sw.Stop();
                 Logger.Debug("filter '" + query + "' gen=" + generation + " computed=" + sw.ElapsedMilliseconds + "ms");
@@ -483,24 +775,41 @@ namespace PyTools.Views
             pinyinEnabled = Index != null ? Index.PinyinEnabled : (Config != null && Config.PinyinSearch);
         }
 
-        /// <summary>纯计算（后台线程安全）：绝对路径条目 + URL 直开 + 内置命令 + 工作流 + 应用 + 引擎兜底，顺序与 v1 一致。</summary>
+        /// <summary>
+        /// 纯计算（后台线程安全）：钉死行（路径 / 收藏入口 / URL / 命令 / 工作流入口）+ 应用打分 + 引擎兜底。
+        /// 2026-12-01（2.4.0-dev4）：收藏与工作流退场主搜索，只留一行入口；应用按匹配度排名（见 <see cref="MatchScore"/>）。
+        /// </summary>
         private static List<AppEntry> ComputeResults(string query, AppIndex index, List<WorkflowDef> workflows,
-            List<WebSearchEngine> engines, string defaultEngine, bool pinyinEnabled)
+            List<WebSearchEngine> engines, string defaultEngine, bool pinyinEnabled, Favorites favorites)
         {
             var list = new List<AppEntry>(64);
             // 绝对路径（2026-11-30，第二版「列表即动作」）：输入磁盘路径时把每个动作摊成一行排在最前——
             // 这是「我要去这个位置」的明确意图，不该被同名应用的模糊命中挤下去
             var pathRows = PathQuery.BuildRows(query);
             list.AddRange(pathRows);
+            // 钉死的收藏行（2026-12-01）：建库查询（收藏 / favorites）、组名 + 空格（明确要进这个组）
+            if (favorites != null) list.AddRange(Favorites.BuildPinnedRows(query, favorites));
             if (WebSearch.IsUrl(query)) list.Add(WebSearch.BuildUrlEntry(query)); // 不受网页搜索开关控制（2026-11-19 定稿）
-            foreach (var command in BuiltinCommands.MatchAll(query)) list.Add(command);
-            if (workflows != null)
-                foreach (var entry in WorkflowCatalog.BuildEntries(workflows, query, pinyinEnabled)) list.Add(entry);
+            // 工作流（2.4.0 P0.3）：退场主搜索，只在整串就是别名（wf / workflow / 工作流）时出
+            // 「浏览工作流」入口行；「工作流管理」与内置命令同名，故跳过内置那条，避免出现两行一样的。
+            var workflowEntry = workflows != null && WorkflowCatalog.IsEntryQuery(query);
+            foreach (var command in BuiltinCommands.MatchAll(query))
+                if (!(workflowEntry && string.Equals(command.CommandId, WorkflowCatalog.ManageId, StringComparison.OrdinalIgnoreCase)))
+                    list.Add(command);
+            if (workflowEntry)
+            {
+                list.Add(WorkflowCatalog.BuildBrowseRow(workflows));
+                list.Add(WorkflowCatalog.BuildManageRow());
+            }
+
+            // 打分池：只剩应用（收藏与工作流都已退场主搜索）
             if (index != null)
-                foreach (var entry in index.Filter(query)) list.Add(entry);
-            // 网页搜索引擎兜底：路径输入下整段不出（2026-11-30 用户反馈「输绝对路径不该冒谷歌搜索之类的选项」）。
-            // 应用/工作流/命令仍参与——它们按名称精确或包含匹配，路径串几乎不会命中，留着不碍事。
-            if (engines != null && pathRows.Count == 0)
+                foreach (var hit in MatchScore.Sort(index.Filter(query))) list.Add(hit.Entry);
+
+            // 网页搜索引擎兜底：路径输入下整段不出（2026-11-30 用户反馈「输绝对路径不该冒谷歌搜索之类的选项」）；
+            // 入口查询（fav / wf …）同理——那时用户要的是进专属状态。
+            if (engines != null && pathRows.Count == 0
+                && !Favorites.IsEntryQuery(query) && !WorkflowCatalog.IsEntryQuery(query))
                 foreach (var entry in WebSearch.BuildFallbackEntries(engines, defaultEngine, query)) list.Add(entry);
             return list;
         }
@@ -525,7 +834,7 @@ namespace PyTools.Views
         private void ApplyResults(int generation, string query, List<AppEntry> computed)
         {
             if (generation != _generation) return; // 已被更新的输入作废（异步取消的核心闸口）
-            if (_actionMode || _toolListMode || _searchMode) return;
+            if (_actionMode || _toolListMode || _searchMode || _listMode != SummonListMode.None) return;
             if (computed == null) return; // 后台计算异常：保持现有列表
             _renderedQuery = query; // 已回贴到该查询（EnsureResultsFresh 的比对基准）
             var benchSw = Bench.Enabled ? Stopwatch.StartNew() : null;
@@ -556,6 +865,12 @@ namespace PyTools.Views
                     vm.Icon = PathQuery.IsFolderRow(vm.Entry)
                         ? FileIcons.Folder()
                         : FileIcons.ForFileLarge(vm.Entry.IconPath);
+                    continue;
+                }
+                // 收藏条目同口径同步取（目录 = 文件夹图标，文件 = 真实路径 32×32）
+                if (Favorites.IsFavEntry(vm.Entry))
+                {
+                    vm.Icon = FavoriteIcon(vm.Entry);
                     continue;
                 }
                 var cached = Index != null ? Index.Icons.GetCached(vm.Entry.IconPath) : null;
@@ -618,6 +933,21 @@ namespace PyTools.Views
                 ModeBadge.Visibility = Visibility.Visible;
                 ModeBadgeText.Text = "工具列表";
             }
+            else if (_favGroup != null)
+            {
+                ModeBadge.Visibility = Visibility.Visible;
+                ModeBadgeText.Text = "收藏夹 · " + _favGroup.Name;
+            }
+            else if (_listMode == SummonListMode.Favorites)
+            {
+                ModeBadge.Visibility = Visibility.Visible;
+                ModeBadgeText.Text = "收藏夹";
+            }
+            else if (_listMode == SummonListMode.Workflows)
+            {
+                ModeBadge.Visibility = Visibility.Visible;
+                ModeBadgeText.Text = "工作流";
+            }
             else ModeBadge.Visibility = Visibility.Collapsed;
             HintOpenText.Text = "打开";
             var hasActions = false;
@@ -628,16 +958,23 @@ namespace PyTools.Views
 
         /// <summary>目标条目可用的动作数（无过滤查询）。动作面板与底部提示条共用同一张动作表，
         /// M4 工具接入时按条目类型裁剪即可，两处自动一致。</summary>
-        private static int AvailableActionCount(AppEntry target)
+        private int AvailableActionCount(AppEntry target)
         {
             return BuildAppActions(target).Count;
         }
 
         /// <summary>应用条目的动作表（v1 createAppActions 七项 + 移除登记，2026-10-30 用户确认）。</summary>
-        private static List<ActionItem> BuildAppActions(AppEntry target)
+        private List<ActionItem> BuildAppActions(AppEntry target)
         {
             // 内置命令条目没有应用动作（工具自带动作面板，M4）；提示条据此自动不显示「操作」段。
             // 绝对路径条目也一样：动作已经摊进列表行（2026-11-30 第二版），不再进动作面板。
+            // 收藏条目例外：给「在资源管理器中显示 / 复制路径 / 从收藏移除」，且不提供任何「新窗口打开」。
+            // 收藏组行（2026-12-01，清单态）：改配置窗 + 死链清理（死链数由组现算）。
+            if (target != null && Favorites.IsFavEntry(target))
+            {
+                var group = Favs != null ? Favs.Find(target.GroupName) : null;
+                return Favorites.BuildActions(target, group != null ? Favorites.CountDead(group) : 0);
+            }
             if (target == null || target.IsCommand) return new List<ActionItem>();
 
             var items = new List<ActionItem>
@@ -743,12 +1080,26 @@ namespace PyTools.Views
 
             if (e.Key == Key.Down || (isCtrl && e.Key == Key.J))
             {
-                if (listVisible && count > 0) { SetSelected(Math.Min(SelectedIndex() + 1, count - 1)); e.Handled = true; }
+                if (listVisible && count > 0)
+                {
+                    bool wrapped;
+                    var next = ListNav.Next(SelectedIndex(), count, out wrapped);
+                    SetSelected(next);
+                    if (wrapped && count > 1) ShowWrapNotice(next == 0); // 单项列表「回环」等于原地，不必提示
+                    e.Handled = true;
+                }
                 return;
             }
             if (e.Key == Key.Up || (isCtrl && e.Key == Key.K))
             {
-                if (listVisible && count > 0) { SetSelected(Math.Max(SelectedIndex() - 1, 0)); e.Handled = true; }
+                if (listVisible && count > 0)
+                {
+                    bool wrapped;
+                    var next = ListNav.Prev(SelectedIndex(), count, out wrapped);
+                    SetSelected(next);
+                    if (wrapped && count > 1) ShowWrapNotice(next == 0);
+                    e.Handled = true;
+                }
                 return;
             }
             if (isCtrl && e.Key == Key.N)

@@ -46,8 +46,10 @@ namespace PyTools
         private bool _hiding; // 收起动画进行中，防重复触发
         private ClipRecord _pendingWriteBack; // 收起并恢复焦点后才写回剪贴板
         private AppIndex _index;
+        private Favorites _favorites; // 收藏（2.4.0 P0）：collections.json，只存路径索引
         private bool _bubbleNextScan; // 手动重扫后气泡反馈（首扫不气泡）
         private string _debugQuery;   // --debug 配套 --query=<词>：呼出即预填搜索（UI 截图自验用）
+        private bool _debugNoSummon;  // 调试分支已自行开窗（如收藏夹配置窗）：不再呼出主搜索窗
         private string _debugDiffLeft;  // --diff-left=<路径>：diff 窗口预载左文件（截图自验用）
         private string _debugDiffRight; // --diff-right=<路径>：diff 窗口预载右文件
         private string _debugOcrImage;  // --ocr-image=<路径>：ocr 窗口预载图片（截图自验用）
@@ -153,6 +155,7 @@ namespace PyTools
             try
             {
                 _config = AppConfig.Load(Path.Combine(AppDirectory, "config.json"));
+                _favorites = Favorites.Load(Path.Combine(AppDirectory, "collections.json")); // 收藏（2.4.0 P0）
                 ReloadWorkflows(); // 工作流清单缓存（搜索入口用；设置关闭后再重载）
                 ApplyTheme();
                 _uiContext = SynchronizationContext.Current;
@@ -192,6 +195,7 @@ namespace PyTools
                 _view.PageStep = _config.PageStep;
                 _view.Config = _config; // 网页搜索开关/引擎表：实时读，设置改动即时生效
                 _view.WorkflowProvider = GetWorkflows; // 工作流清单（缓存，设置关闭后重载）
+                _view.Favs = _favorites;                // 收藏（2.4.0 P0）
                 _view.LaunchRequested += OnLaunchRequested;
                 _view.ActionRequested += OnActionRequested;
 
@@ -250,6 +254,8 @@ namespace PyTools
                     if (ReferenceEquals(content, _view))
                     {
                         if (_view.TryExitActionMode()) return;
+                        if (_view.TryExitFavoriteGroup()) return; // 收藏夹条目列表 → 组列表（或普通搜索）（2026-12-01）
+                        if (_view.TryExitModeList()) return;     // 收藏 / 工作流清单态 → 普通搜索态（2026-12-01）
                         if (_view.TryExitToolListMode()) return; // 工具列表模式 → 普通搜索态（2026-11-06）
                         if (_view.TryExitSearchMode()) return;   // 引擎前缀态 → 普通搜索态（2026-11-19）
                         HideSummon();
@@ -380,6 +386,16 @@ namespace PyTools
                         return;
                     }
                     if (args.Contains("--clipboard")) ShowClipboard();
+                    else if (ArgValue(args, "--fav-window=") != null)
+                    {
+                        // 收藏夹配置窗自验（--fav-window=<组名>，<new> 为新建）：直接弹窗截图，不经过搜索
+                        var favName = ArgValue(args, "--fav-window=");
+                        var favGroup = string.Equals(favName, "<new>", StringComparison.OrdinalIgnoreCase)
+                            ? null
+                            : (_favorites != null ? _favorites.Find(favName) : null);
+                        FavoriteWindow.Open(_favorites, favGroup, null);
+                        _debugNoSummon = true; // 配置窗自验：不再呼出主搜索窗，否则 Topmost 的壳会盖住它
+                    }
                     else if (folderSearchArg != null)
                     {
                         // 快搜窗自验：不要求资源管理器在前台，可直接指定目录与预填查询（无来源窗口 → 选目录退回新开窗口）
@@ -427,8 +443,34 @@ namespace PyTools
                         Views.Bench.Run((SummonView)_view, "2.2.0",
                             Path.Combine(AppDirectory, "bench-report.txt"), Shutdown);
                     }
-                    else ShowSummon();
-                    if (_debugQuery != null)
+                    else if (!_debugNoSummon) ShowSummon();
+                    // 收藏夹组视图自验（--fav-group=<组名>）：必须在 ShowSummon 之后——
+                    // 呼出会走 ResetForSummon 清空视图状态；--query= 的值作为组内过滤词
+                    var debugFavGroup = ArgValue(args, "--fav-group=");
+                    if (debugFavGroup != null && _favorites != null)
+                    {
+                        var group = _favorites.Find(debugFavGroup);
+                        if (group == null) Logger.Error("fav-group not found: " + debugFavGroup);
+                        else
+                        {
+                            Logger.Info("fav-group probe " + group.Name + " items=" + group.Items.Count);
+                            _view.EnterFavoriteGroup(group, _debugQuery);
+                        }
+                    }
+                    // 清单态自验（--fav-list / --wf-list）：同样必须在 ShowSummon 之后，--query= 作过滤词
+                    var debugFavList = args.Contains("--fav-list");
+                    var debugWfList = args.Contains("--wf-list");
+                    if (debugFavList)
+                    {
+                        Logger.Info("fav-list probe");
+                        _view.EnterFavoritesMode(_debugQuery ?? "");
+                    }
+                    else if (debugWfList)
+                    {
+                        Logger.Info("wf-list probe");
+                        _view.EnterWorkflowsMode(_debugQuery ?? "");
+                    }
+                    if (_debugQuery != null && debugFavGroup == null && !debugFavList && !debugWfList)
                     {
                         // --query 配套当前视图：截图自验用
                     if (args.Contains("--clipboard")) _clipView.SearchBox.Text = _debugQuery;
@@ -1463,6 +1505,89 @@ namespace PyTools
         /// （用户反馈「打开的文件资源浏览器会出现在底下」）。壳真正隐藏后再开，并由 OpenExplorer
         /// 自己把那个窗口抢到前台。
         /// </summary>
+        /// <summary>
+        /// 收藏行执行（2026-12-01，2.4.0 P0）：建库 / 进组 / 改配置 / 清理死链 / 打开条目。
+        /// 打开条目与路径行同口径：目录 → 资源管理器（打开后抢前台），文件 → 默认程序；
+        /// 一律不提供「新窗口打开」。
+        /// </summary>
+        private void RunFavoriteRow(AppEntry entry)
+        {
+            if (Favorites.IsKind(entry, Favorites.BrowseId))
+            {
+                // 主搜索入口行：切到收藏清单态（组列表），打字即过滤
+                Logger.Info("favorites mode enter");
+                _view.EnterFavoritesMode("");
+                return;
+            }
+            if (Favorites.IsKind(entry, Favorites.KindNew))
+            {
+                OpenFavoriteWindow(null);
+                return;
+            }
+            if (Favorites.IsKind(entry, Favorites.KindOpenGroup))
+            {
+                var group = _favorites.Find(entry.GroupName);
+                if (group == null) { _view.ShowToast("收藏夹不存在：" + entry.GroupName); return; }
+                Logger.Info("favorites enter " + group.Name + " filter=" + entry.Args);
+                _view.EnterFavoriteGroup(group, entry.Args); // 组名后的过滤词一并带入（「素材 图标」一步到位）
+                return;
+            }
+            if (Favorites.IsKind(entry, Favorites.KindEditGroup))
+            {
+                OpenFavoriteWindow(_favorites.Find(entry.GroupName));
+                return;
+            }
+            if (Favorites.IsKind(entry, Favorites.KindCleanup))
+            {
+                var group = _favorites.Find(entry.GroupName);
+                if (group == null) return;
+                var removed = _favorites.CleanupDead(group);
+                try { _favorites.Save(); }
+                catch (Exception ex) { Logger.Error("favorites cleanup save failed: " + ex.Message); }
+                Logger.Info("favorites cleanup " + group.Name + " removed=" + removed);
+                _view.OnFavoritesChanged();
+                _view.ShowToast("已清理 " + removed + " 项失效路径");
+                return;
+            }
+            if (Favorites.IsKind(entry, Favorites.KindItem)) OpenFavoriteItem(entry);
+        }
+
+        private void OpenFavoriteItem(AppEntry entry)
+        {
+            var path = entry.Path;
+            bool isDir, isFile;
+            try
+            {
+                isDir = Directory.Exists(path);
+                isFile = File.Exists(path);
+            }
+            catch { isDir = false; isFile = false; }
+
+            if (!isDir && !isFile) { _view.ShowToast("路径不存在：" + path); return; }
+
+            Logger.Info("favorites open " + path);
+            // 壳隐藏后再开：Topmost 前台壳会把新开的资源管理器压到底层（同路径行，2026-12-01）
+            HideSummon(false, delegate
+            {
+                var ok = ShellWindows.OpenExplorer(path, !isDir);
+                if (!ok) Logger.Error("favorites open failed: " + path);
+            });
+        }
+
+        /// <summary>打开收藏夹配置窗（group 为 null 时新建）。先隐藏呼出壳，否则独立窗被 Topmost 壳压住。</summary>
+        private void OpenFavoriteWindow(FavoriteGroup group)
+        {
+            Logger.Info("favorites window open " + (group != null ? group.Name : "<new>"));
+            HideSummon(false, delegate
+            {
+                FavoriteWindow.Open(_favorites, group, delegate(FavoriteGroup saved)
+                {
+                    Logger.Info("favorites window saved " + saved.Name + " items=" + saved.Items.Count);
+                    _view.OnFavoritesChanged();
+                });
+            });
+        }
+
         private void RunPathRow(AppEntry entry)
         {
             var target = PathQuery.TargetOf(entry);
@@ -1526,6 +1651,11 @@ namespace PyTools
                     RunPathRow(entry); // 绝对路径条目（2026-11-30 第二版：每个动作一行，回车即执行）
                     return;
                 }
+                if (Favorites.IsFavEntry(entry))
+                {
+                    RunFavoriteRow(entry); // 收藏行（2.4.0 P0）
+                    return;
+                }
                 if (string.Equals(entry.CommandId, "web-open", StringComparison.OrdinalIgnoreCase))
                 {
                     // 网页搜索 / URL 直开（2026-11-19）：URL 由 View 或 WebSearch 预先拼好放在 CommandArg
@@ -1540,6 +1670,13 @@ namespace PyTools
                 if (string.Equals(entry.CommandId, "tools", StringComparison.OrdinalIgnoreCase))
                 {
                     _view.EnterToolListMode(); // 工具列表模式（2026-11-06，v1 tools 命令同款）
+                    return;
+                }
+                if (string.Equals(entry.CommandId, WorkflowCatalog.BrowseId, StringComparison.OrdinalIgnoreCase))
+                {
+                    // 主搜索入口行：切到工作流清单态（首行是管理项，其余是可运行的流程）
+                    Logger.Info("workflow mode enter");
+                    _view.EnterWorkflowsMode("");
                     return;
                 }
                 if (string.Equals(entry.CommandId, "workflow-run", StringComparison.OrdinalIgnoreCase))
@@ -1652,6 +1789,56 @@ namespace PyTools
                         _view.ShowToast("移除登记失败：清单中没有该条目");
                     }
                     return;
+                case "fav-reveal":
+                {
+                    // 收藏条目「在资源管理器中显示」：同路径行的打开时机（壳隐藏后再开 + 抢前台）
+                    var favPath = entry.Path;
+                    var favIsDir = false;
+                    try { favIsDir = Directory.Exists(favPath); } catch { }
+                    if (!favIsDir && !File.Exists(favPath)) { FinishAction("路径不存在：" + favPath); return; }
+                    Logger.Info("fav-reveal " + favPath);
+                    HideSummon(false, delegate
+                    {
+                        if (!ShellWindows.OpenExplorer(favPath, !favIsDir)) Logger.Error("fav-reveal failed: " + favPath);
+                    });
+                    return;
+                }
+                case "fav-copy-path":
+                    FinishAction(CopyText(entry.Path));
+                    return;
+                case "fav-edit-group":
+                    // 组行动作（2026-12-01）：改配置窗（改名 / 增删 / 收藏窗显示形式）
+                    OpenFavoriteWindow(_favorites.Find(entry.GroupName));
+                    return;
+                case "fav-cleanup-group":
+                {
+                    var cleanupGroup = _favorites.Find(entry.GroupName);
+                    if (cleanupGroup == null) { FinishAction("收藏夹已不存在：" + entry.GroupName); return; }
+                    var cleaned = _favorites.CleanupDead(cleanupGroup);
+                    try { _favorites.Save(); }
+                    catch (Exception ex) { Logger.Error("favorites cleanup save failed: " + ex.Message); }
+                    Logger.Info("favorites cleanup " + cleanupGroup.Name + " removed=" + cleaned);
+                    _view.ExitActionMode();
+                    _view.OnFavoritesChanged();
+                    _view.ShowToast("已清理 " + cleaned + " 项失效路径");
+                    return;
+                }
+                case "fav-remove":
+                {
+                    var favGroup = _favorites.Find(entry.GroupName);
+                    if (favGroup == null || !_favorites.RemoveItem(favGroup, entry.Path))
+                    {
+                        FinishAction("从收藏移除失败：条目已不存在");
+                        return;
+                    }
+                    try { _favorites.Save(); }
+                    catch (Exception ex) { Logger.Error("favorites remove save failed: " + ex.Message); }
+                    Logger.Info("favorites remove " + entry.Path + " from " + favGroup.Name);
+                    _view.ExitActionMode();
+                    _view.OnFavoritesChanged();
+                    _view.ShowToast("已从「" + favGroup.Name + "」移除");
+                    return;
+                }
                 default:
                     _view.ShowToast("未知操作：" + actionId);
                     return;
