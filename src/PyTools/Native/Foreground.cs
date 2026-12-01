@@ -93,5 +93,27 @@ namespace PyTools.Native
             }
             return false;
         }
+
+        /// <summary>
+        /// 把指定窗口抢到前台（两步：attach 输入队列 → 补一次 ALT 键事件绕过前台锁）。
+        /// 用在「从低层钩子回调里弹出独立窗」这种场景：本进程不在前台，光调 WPF 的 Activate()
+        /// 会被系统静默拒绝，窗口虽然可见但键盘事件仍然流向前台程序（快速搜索窗曾因此按 Esc / 失焦都不收）。
+        /// 与 <see cref="Restore"/> 的区别：验证采样更短（20ms×3），可以在 UI 线程同步调用。
+        /// </summary>
+        public static bool Force(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                if (!TrySetForeground(hwnd, attempt)) continue;
+                for (var i = 0; i < 3; i++)
+                {
+                    if (NativeMethods.GetForegroundWindow() == hwnd) return true;
+                    Thread.Sleep(20);
+                }
+            }
+            Logger.Debug("foreground force failed target=0x" + hwnd.ToString("X"));
+            return false;
+        }
     }
 }

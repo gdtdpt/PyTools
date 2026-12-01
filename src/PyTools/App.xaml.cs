@@ -61,6 +61,10 @@ namespace PyTools
         private IntPtr _capturedTarget = IntPtr.Zero;
         private SynchronizationContext _uiContext;
 
+        // ---- 资源管理器当前目录快搜（2026-11-30）----
+        private ExplorerSlashHook _folderSearchHook;     // 低层键盘钩子：资源管理器里裸 / 触发
+        private FolderSearchWindow _folderSearchWindow;  // 独立快搜窗（右下角，不占主呼出壳）
+
         // ---- 工具固定尺寸模式（M4，cron 首用；参照 v1 window-manager 的 setToolWindow/resetToolWindow）----
         private bool _toolSizeMode;        // 当前处于工具固定尺寸模式
         private Rect _toolRestoreBounds;   // 进入模式前的窗口 bounds（还原点）
@@ -83,6 +87,17 @@ namespace PyTools
             var debug = args.Contains("--debug");
             var bench = args.Contains("--bench");
             if (bench) PyTools.Core.SingleInstance.Suffix = ".Bench"; // 诊断实例：不与正式实例抢互斥体
+            // 截图自验实例：--probe 让任意调试视图用 .Probe 互斥体，可与用户正在运行的正式实例并存
+            if (args.Contains("--probe")) PyTools.Core.SingleInstance.Suffix = ".Probe";
+            // 快搜自验实例：--folder-search[=<目录>] 直接弹出快搜窗（不依赖资源管理器前台），独立互斥体
+            var folderSearchArg = args.Find(a => a.StartsWith("--folder-search", StringComparison.Ordinal));
+            if (folderSearchArg != null) PyTools.Core.SingleInstance.Suffix = ".FolderSearch";
+            // 导航通道探针（--nav-test=）独立互斥体，可与正式实例并存
+            if (args.Find(a => a.StartsWith("--nav-test=", StringComparison.Ordinal)) != null)
+                PyTools.Core.SingleInstance.Suffix = ".NavTest";
+            // 资源管理器「打开并抢前台」探针（--explorer-test=）独立互斥体
+            if (args.Find(a => a.StartsWith("--explorer-test=", StringComparison.Ordinal)) != null)
+                PyTools.Core.SingleInstance.Suffix = ".ExplorerTest";
             foreach (var arg in args)
             {
                 if (arg.StartsWith("--query=", StringComparison.Ordinal))
@@ -310,6 +325,12 @@ namespace PyTools
                 _single.ListenShow(_uiContext, ToggleSummon);
                 _single.ListenAddApp(_uiContext, HandleAddAppRequest);
 
+                // 资源管理器当前目录快搜：在资源管理器文件列表里按裸 / 触发。
+                // 钩子只负责判定与吞键，读路径/枚举/弹窗全部异步，绝不占用钩子回调。
+                _folderSearchHook = new ExplorerSlashHook();
+                _folderSearchHook.Triggered += OnExplorerSlashCaptured;
+                if (!_folderSearchHook.Install()) Logger.Error("folder-search hook install failed");
+
                 // 右键菜单自愈：开关开启但注册表与期望不符（挪目录/旧格式）时幂等重写（v1 repair 语义）
                 if (_config.AddAppContextMenu)
                 {
@@ -319,6 +340,22 @@ namespace PyTools
 
                 Logger.Info("started, liteMode=" + _config.LiteMode + ", debug=" + debug);
 
+                // 探针：--explorer-test=<路径>[|select] 在资源管理器打开并抢前台（真机核验用）。
+                // **故意放在 debug 分支之前**：不建任何窗口 → 本进程就是"不在前台"的后台进程，
+                // 与真机上「呼出壳已隐藏、由本进程去开 explorer」的状态一致，才能验证抢前台的成色。
+                var explorerTest = ArgValue(args, "--explorer-test=");
+                if (!string.IsNullOrEmpty(explorerTest))
+                {
+                    var selectFile = explorerTest.EndsWith("|select", StringComparison.OrdinalIgnoreCase);
+                    var probeTarget = selectFile
+                        ? explorerTest.Substring(0, explorerTest.Length - "|select".Length)
+                        : explorerTest;
+                    var opened = PyTools.Native.ShellWindows.OpenExplorer(probeTarget, selectFile);
+                    Logger.Info("explorer-test open=" + opened + " target=" + probeTarget + " select=" + selectFile);
+                    System.Threading.Thread.Sleep(2500); // 等 explorer 建窗 + 抢前台落地再退出
+                    return;
+                }
+
                 if (debug)
                 {
                     // 调试模式：启动即显示且禁用失焦隐藏（与 v1 --debug 语义一致）
@@ -327,7 +364,29 @@ namespace PyTools
                         DumpClipboardForOcr(_debugClipDump); // 诊断：落盘剪贴板字节后直接退出
                         return;
                     }
+                    // 探针：--nav-test=<strategy>|<hwnd>|<path> 对比不同导航通道（地址栏/导航窗格表现）
+                    var navTest = ArgValue(args, "--nav-test=");
+                    if (!string.IsNullOrEmpty(navTest))
+                    {
+                        var parts = navTest.Split('|');
+                        long rawHandle;
+                        if (parts.Length >= 3 && long.TryParse(parts[1], out rawHandle))
+                        {
+                            var ok = PyTools.Native.ShellWindows.TryNavigateWith(
+                                new IntPtr(rawHandle), parts[2], parts[0]);
+                            Logger.Info("nav-test " + parts[0] + " -> " + ok);
+                        }
+                        System.Threading.Thread.Sleep(1500); // 等导航落地再退出，探针随后截图
+                        return;
+                    }
                     if (args.Contains("--clipboard")) ShowClipboard();
+                    else if (folderSearchArg != null)
+                    {
+                        // 快搜窗自验：不要求资源管理器在前台，可直接指定目录与预填查询（无来源窗口 → 选目录退回新开窗口）
+                        var dir = ArgValue(args, "--folder-search=");
+                        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = AppDirectory;
+                        ShowFolderSearch(dir, ArgValue(args, "--folder-query="), IntPtr.Zero);
+                    }
                     else if (args.Contains("--vsc")) ShowVsc();
                     else if (args.Contains("--format")) ShowFormat();
                     else if (args.Contains("--encode")) ShowEncode();
@@ -510,6 +569,47 @@ namespace PyTools
                 handled = true;
             }
             return IntPtr.Zero;
+        }
+
+        // ---- 资源管理器当前目录快搜 ----
+
+        /// <summary>
+        /// 钩子命中回调（运行在钩子回调线程，即 UI 线程的消息循环内）。
+        /// 这里只做转发就返回：低层钩子回调超时会被系统摘掉，任何 COM/IO 都必须挪到后面。
+        /// </summary>
+        private void OnExplorerSlashCaptured()
+        {
+            Dispatcher.BeginInvoke(new Action(OpenFolderSearchForForeground),
+                System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        /// <summary>读前台资源管理器的当前目录，弹快搜窗。读不到目录就什么都不做（按键已被吞，代价可接受）。</summary>
+        private void OpenFolderSearchForForeground()
+        {
+            try
+            {
+                var foreground = NativeMethods.GetForegroundWindow();
+                string dir;
+                if (!ShellWindows.TryGetFolderPath(foreground, out dir) || !Directory.Exists(dir))
+                {
+                    Logger.Debug("folder search: no folder path for foreground window");
+                    return;
+                }
+                ShowFolderSearch(dir, null, foreground);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("folder search open failed: " + ex);
+            }
+        }
+
+        /// <summary>弹出（或刷新）快搜窗。query 非空时预填查询（自验用）。
+        /// sourceExplorer：触发快搜的资源管理器窗口；选目录时在它内部跳转，IntPtr.Zero = 无来源（退回新开窗口）。</summary>
+        private void ShowFolderSearch(string dir, string query, IntPtr sourceExplorer)
+        {
+            if (_folderSearchWindow == null) _folderSearchWindow = new FolderSearchWindow();
+            _folderSearchWindow.ShowForDirectory(dir, _index != null && _index.PinyinEnabled, sourceExplorer);
+            if (!string.IsNullOrEmpty(query)) _folderSearchWindow.View.SetQuery(query);
         }
 
         // ---- 呼出 / 收起 ----
@@ -1352,11 +1452,80 @@ namespace PyTools
             }
         }
 
+        /// <summary>
+        /// 绝对路径行执行（2026-11-30 第二版「列表即动作」）：按行的 Kind 分发，不再走动作面板。
+        /// 目录在资源管理器展开；文件交默认程序；「所在目录」用 explorer /select 选中文件；
+        /// 两个终端项复用 TerminalLauncher（与应用动作同一实现）；「路径不存在」那行落到父目录。
+        /// 一律成功才收窗，失败弹 toast 留在原地让用户换一行按。
+        ///
+        /// 资源管理器分支（2026-12-01）一律挂到 afterHide + OpenExplorer：explorer 的窗口由已在运行
+        /// 的 shell 建，拿不到本进程的前台授权，壳还是 Topmost 前台时开出来的窗口只能排到 Z 序底部
+        /// （用户反馈「打开的文件资源浏览器会出现在底下」）。壳真正隐藏后再开，并由 OpenExplorer
+        /// 自己把那个窗口抢到前台。
+        /// </summary>
+        private void RunPathRow(AppEntry entry)
+        {
+            var target = PathQuery.TargetOf(entry);
+            var error = (string)null;
+            string explorerTarget = null;   // 非空 = 走「资源管理器打开」，延后到壳隐藏后执行
+            var explorerSelect = false;
+
+            try
+            {
+                if (PathQuery.IsKind(entry, PathQuery.KindFile))
+                {
+                    if (!File.Exists(target)) { _view.ShowToast("路径不存在：" + target); return; }
+                    if (!ShellWindows.OpenItem(target)) error = "打开失败：" + target;
+                }
+                else if (PathQuery.IsKind(entry, PathQuery.KindFileDir))
+                {
+                    // Path 存的是文件本身（TargetPath 是它所在目录）：优先在资源管理器里选中该文件
+                    var file = entry.Path;
+                    if (!string.IsNullOrEmpty(file) && File.Exists(file)) { explorerTarget = file; explorerSelect = true; }
+                    else if (Directory.Exists(target)) explorerTarget = target;
+                    else { _view.ShowToast("目录不存在：" + target); return; }
+                }
+                else if (PathQuery.IsKind(entry, PathQuery.KindCmd)) error = TerminalLauncher.OpenCmd(target);
+                else if (PathQuery.IsKind(entry, PathQuery.KindPowershell)) error = TerminalLauncher.OpenPowerShell(target);
+                else
+                {
+                    // dir / missing-dir：都在资源管理器里打开目录
+                    if (!Directory.Exists(target)) { _view.ShowToast("目录不存在：" + target); return; }
+                    explorerTarget = target;
+                }
+            }
+            catch (Exception ex) { error = "打开失败：" + ex.Message; }
+
+            if (error != null) { _view.ShowToast(error); return; }
+
+            if (explorerTarget != null)
+            {
+                var open = explorerTarget;
+                var select = explorerSelect;
+                Logger.Info("path row " + entry.CommandArg + " " + open + (select ? " (select)" : ""));
+                HideSummon(false, delegate
+                {
+                    // 失败只能落日志：壳已隐藏，toast 用户看不见（存在性已在上面挡过，这里只剩极端竞态）
+                    if (!ShellWindows.OpenExplorer(open, select)) Logger.Error("path row open failed: " + open);
+                });
+                return;
+            }
+
+            Logger.Info("path row " + entry.CommandArg + " " + target);
+            // restoreFocus=false：刚打开的窗口应留前台，不把呼出前的窗口抢回来
+            HideSummon(restoreFocus: false);
+        }
+
         private void OnLaunchRequested(AppEntry entry)
         {
             // 内置命令条目（M4 工具入口）：按 Kind 切视图或执行动作，不当作文件启动
             if (entry != null && entry.IsCommand)
             {
+                if (string.Equals(entry.CommandId, PathQuery.CommandId, StringComparison.OrdinalIgnoreCase))
+                {
+                    RunPathRow(entry); // 绝对路径条目（2026-11-30 第二版：每个动作一行，回车即执行）
+                    return;
+                }
                 if (string.Equals(entry.CommandId, "web-open", StringComparison.OrdinalIgnoreCase))
                 {
                     // 网页搜索 / URL 直开（2026-11-19）：URL 由 View 或 WebSearch 预先拼好放在 CommandArg
@@ -1429,8 +1598,16 @@ namespace PyTools
                     return;
                 case "show-folder":
                 {
-                    var error = OpenInExplorer(TargetFileOf(entry));
-                    FinishAction(error);
+                    // 同 RunPathRow 的资源管理器分支：壳隐藏后再开，否则新窗口排到 Z 序底部（2026-12-01）
+                    var file = TargetFileOf(entry);
+                    var isDir = false;
+                    try { isDir = Directory.Exists(file); } catch { }
+                    if (!isDir && !File.Exists(file)) { FinishAction("目标不存在：" + file); return; }
+                    Logger.Info("show-folder " + file);
+                    HideSummon(false, delegate
+                    {
+                        if (!ShellWindows.OpenExplorer(file, !isDir)) Logger.Error("show-folder open failed: " + file);
+                    });
                     return;
                 }
                 case "copy-name":
@@ -1503,17 +1680,6 @@ namespace PyTools
             if (!string.IsNullOrEmpty(entry.TargetDir)) return entry.TargetDir;
             try { return Path.GetDirectoryName(TargetFileOf(entry)) ?? ""; }
             catch { return ""; }
-        }
-
-        private string OpenInExplorer(string path)
-        {
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return "目标不存在：" + path;
-            try
-            {
-                Process.Start("explorer.exe", "/select,\"" + path + "\"");
-                return null;
-            }
-            catch (Exception ex) { return "打开目录失败：" + ex.Message; }
         }
 
         private static string CopyText(string text)
@@ -1696,6 +1862,8 @@ namespace PyTools
                 }
                 if (_hotkeySource != null) _hotkeySource.Dispose();
                 if (_clipWatcher != null) _clipWatcher.Dispose();
+                if (_folderSearchHook != null) _folderSearchHook.Dispose();
+                if (_folderSearchWindow != null) _folderSearchWindow.Close();
                 if (_diffWindow != null) _diffWindow.Close(); // 常驻工具窗口随托盘退出一并关闭
                 if (_ocrWindow != null) _ocrWindow.Close();
                 if (_window != null && _window.IsVisible)

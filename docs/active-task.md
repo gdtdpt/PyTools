@@ -3,7 +3,7 @@
 > **仓库剥离说明（2026-11-06）**：本仓库由旧仓库 `pytools` 的 `v2/` 子目录经 `git subtree split` 剥离而来，26 个提交历史连续（作者已统一重写为 gdtdpt）。文中提及的 `40afd24` 等提交号在剥离重写后已变化（旧号仅作历史索引）；提及 `v2/...` 的路径一律对应本仓库根。
 
 状态：**工作流功能 2.2.0 已验收通过、待发布（2026-11-30）**；提交 de256cb + 本地 tag v2.2.0，产物 `dist/PyTools-2.2.0-win64.zip`，发布说明见 docs/release-notes.md。以下为 dev1–dev3 迭代记录——dev1/dev2 反馈已迭代：①工作流条目副标题为节点构成摘要（`WorkflowCatalog.Summarize`，如「应用 1 · CMD 1 · 文件夹/网址 1 · 共 3 步」）；②内置 `workflow` 命令回车直达设置「工作流」页（`SettingsWindow(initialPage)` + `NavigateTo(tag)`）；③「路径」类型文案改「文件夹/网址」（徽章/摘要/编辑表单字段统一，避免与执行路径混淆）；④应用选择重构为自绘可筛选选择框（2026-11-25 二轮反馈：两件套「下拉+下方筛选框」先输入后开下拉的操作别扭，用户提议自实现 select filter）——单输入框+实时过滤浮层：输入即过滤（名称/路径/拼音首字母包含匹配）、点右侧箭头展开全部、↓↑ 选择/Enter 确认/Esc 恢复已选文本、未提交关闭回滚文本；浮层行复用 ComboBoxItem 样式（名称+灰色路径），「浏览其他程序…」始终兜底。五轮反馈（2026-11-27）：主搜索 workflow 回车后设置窗「有时候跳到底层」——workflow 分支错误时序 HideSummon();OpenSettings()（壳 Topmost 前台未隐藏就 Show 设置窗，随即被壳的隐藏/焦点恢复压后，同 HideSummon 注释记载的 diff 实测坑）→ 改 HideSummon(false, () => OpenSettings("workflow"))（restoreFocus=false 焦点转交设置窗 + afterHide 等壳真正隐藏再开窗），OpenSettings 新开窗路径补 Show()+Activate()。探针端到端验证（消息通道零全局输入）：PostMessage WM_HOTKEY→呼出壳→WM_CHAR 输 workflow→回车→设置窗直达工作流页且浮在所有正常窗口之上。浮层整体不可交互（点行/↑↓/Enter 全死）→ 两处类处理器 Handled 拦截：①行点击改 PreviewMouseLeftButtonUp（ListBoxItem 按下捕获鼠标、抬起把 MouseLeftButtonUp 标 Handled，普通 += 收不到）②键改 box.PreviewKeyDown（TextBoxBase 类处理 ↑↓ 标 Handled）；顺带修 MoveHighlight 会把高亮移到「结果过多」禁用行（HighlightAt/MoveHighlight/SelectedChoice 跳过 !IsEnabled）。探针三帧实测：jsb 过滤高亮行0 → Down 高亮移到浏览兜底 → Enter 提交弹出文件对话框；点击行选中链路另验（浮层关/框显记事本/步骤行显 notepad.exe/参数预填 {path}/提示应用已设置）。三轮反馈：占位提示被光标压字（同 dev2 五处同款坑，占位起点只右移了 1 DIP）→ 占位对齐终版方案（2026-11-27，用户约定推翻「隐藏光标」方案）：光标恢复常驻（用户明确：空文本也必须有光标提示可输入），占位起点改为运行时测量——box.GetRectFromCharacterIndex(0).X + 3.5 DIP（光标宽 ≈1 + 间隔 2.5 DIP，200% DPI 下即 5px，用户约定「光标与占位间隔 5px 左右」）。根因：模板 Border + PART_ContentHost Margin(Padding) 与 TextBox 内部 padding 叠加后，实际文本起点比 border+padding 更靠右 ~8.5 DIP 且不随 padding 线性变化（margin 3/9/11/13 DIP 四次硬编码全翻车的真正原因），无法静态推算，只能运行时测量。探针实测：光标 x=572-573 闪烁可见、占位墨迹 x=581 起、间隙 ~7px、无重叠。另外 MakeLabelRow 标签列 64→88 DIP（「文件夹或网址」六字显示不全）。卡顿修复：①拼音变体 BuildAppChoices 一次性预缓存（AppChoice.PinyinVariants，原逐键全量 Expand）②浮层渲染上限 50 条+溢出提示行 ③PopupAnimation Fade→None。selftest 120 全过。MakeAppCombo 重写（SettingsWindow.xaml.cs）+ MakeAppChoiceRow 新增；ComboBox 两件套弃用。定稿与实现落点见下方定稿节。上一任务：2.1.1 已发布（2026-11-25，数字键语义修正）。
-更新时间：2026-11-25
+更新时间：2026-11-30
 
 ## 工作流（2026-11-25 设计定稿，用户逐项确认 + 原型图确认）
 
@@ -995,3 +995,187 @@ v1 缺陷（2026-11-04 实测）闭环：Electron `setLoginItemSettings` 的 Run
 **验证方式**：①管理员步骤命令 `cd` 输出应为 `step.Dir`；②含空格目录（如 `C:\Program Files\...`）正常；③普通步骤回归；④UAC 点「否」仍走失败重试；⑤selftest 加一条参数构造断言。
 
 **进度**：已按方案编码（`WorkflowArgs.BuildCmdArguments` + Launch 调用 + selftest 断言），版本进位 `2.2.3-dev1`，构建 OK（592KB），selftest 124 全过，`dist/PyTools-2.2.3-dev1-win64.zip` 已打。真实 cmd 探针验证 `cd /d <dir> & cd` 输出指定目录。未提交，等真机验收（重点：UAC 提权后目录是否正确）。
+
+---
+
+## 资源管理器「当前目录快搜」（2026-11-30，2.2.4-dev1，待真机验收）
+
+**需求**：在文件资源管理器里按裸 `/`，鼠标所在屏右下角浮出搜索窗，对**当前目录这一层**的文件/目录名即时过滤，回车打开；Esc / 失焦收起。对标 Listary 的 Type-to-Search，触发键取 `/`（与 vim 一致，用户拍板）。
+
+**设计要点**
+
+| 环节 | 做法 | 关键约束 |
+|---|---|---|
+| 触发 | `WH_KEYBOARD_LL` 低层键盘钩子（`Native/ExplorerSlashHook`） | 裸键不能注册成全局热键（会抢走所有程序的 `/`）；只吞「前台 `CabinetWClass` + 焦点不在 Edit/ComboBox + 无 Ctrl/Alt/Win/Shift」这一种情形，其余一律 `CallNextHookEx` |
+| 取当前目录 | `Shell.Application.Windows()` 反射调用（`Native/ShellWindows`） | `Windows()` 是方法不是属性；必须在 STA 线程（UI 线程）调用 |
+| 枚举 + 过滤 | `Core/FolderSearch`：`DirectoryInfo.EnumerateFileSystemInfos` 只枚举当前层 | 过滤口径与启动器一致：精确 > 前缀 > 包含，拼音首字母另行加分；同分目录优先 |
+| 窗口 | `Windows/FolderSearchWindow` + `Views/FolderSearchView` | 复用 `SummonWindowBase`（无边框/置顶/Esc）；DIP 空间定位到工作区右下角，`SizeToContent=Height` + **底边锚定**（高度变化只改 Top，窗口向上生长，不向屏幕下溢出） |
+
+**钩子回调纪律**：回调里只做 vkCode / 类名 / 修饰键判断，命中后立刻返回并 `Dispatcher.BeginInvoke` 抛给 UI 线程——低层钩子回调超时会被系统摘掉（表现为全局键盘失灵），COM 与目录枚举一律不许在回调里做。
+
+**UI 上踩过的两个坑（本次实现中修正）**
+1. **内层面板盖住外层圆角**：WPF 的 `Border` 不把子元素裁成圆角，头部白底（`Bg.Input`）矩形的直角会把外层圆角顶成直角。修法：头部/底部面板各自带外侧圆角（`8,8,0,0` / `0,0,8,8`），列表收起时头部四角全圆并去掉下边框（`ApplyHeaderShape`）。
+2. **枚举结果被过滤代号误丢弃**：过滤代号用于作废旧查询，但枚举完成回调若也用它判断，会在用户已开始打字时丢掉整批结果（列表恒空）。修法：拆成 `_loadToken`（目录装载）与 `_filterGeneration`（过滤）两套代号。
+
+**其它细节**：行高 36 DIP（通用列表是 48，单行条目 48 显太空，按反馈收紧）；目录图标走 `FileIcons.Folder()`（`SHGetFileInfo` 传 `FILE_ATTRIBUTE_DIRECTORY`，`ForPath` 按扩展名取图标对目录无效）；文件显示大小。
+
+**验证情况**
+- selftest 128 项全过（新增 4 项：过滤打分/拼音开关/右下角定位/触发判定）。
+- 截图自验（`--debug --folder-search=<dir> [--folder-query=<词>]`）：空态只显示目录+输入框且四角圆；「view」命中 Views 文件夹带黄色文件夹图标；「a」命中 6 项、图标/大小/选中态正常；窗口变高时底边固定、向上生长。
+- 日志确认 `explorer slash hook installed`；位置 2704/1768 = 工作区右下各留 16 DIP（200% 缩放下 32 物理像素）。
+
+**待真机验收**：①资源管理器里按 `/` 是否弹窗且目录正确；②在地址栏/搜索框里打 `/` 不被接管；③记事本等其它程序打 `/` 不受影响；④Shift+/ 出问号不被吞；⑤回车打开文件/目录；⑥Esc 与点别处收起。
+
+**产物**：`dist/PyTools-2.2.4-dev1-win64.zip`（未提交、未打 tag，等验收）。
+
+---
+
+## 快搜 2.2.4-dev2 迭代 + 主搜索绝对路径条目（2026-11-30，待真机验收）
+
+**用户反馈四项**：①可执行文件没读到自己的图标；②快搜窗选择键要与主功能一致（Ctrl+J/K/P/N）；③资源管理器失焦 / 快搜框失焦 / 焦点在输入框按 Esc，三种情况都不收起（实测都没生效）；④主搜索框输入磁盘绝对路径时，目录给「打开目录」，文件给「打开文件」+「打开文件所在目录」。
+
+### ① exe 图标：按真实路径取，不再只有通用图标
+
+`FileIcons` 原来一律 `SHGetFileInfo` + `SHGFI_USEFILEATTRIBUTES`（假文件名 `file.exe`），只能拿到**通用 exe 图标**；而图标长在文件自身上的类型（exe/lnk/ico/scr/cpl/msi/pif/url）必须读真实路径。
+- 新增 `ForFile(path)`：`OwnIcon(扩展名) && File.Exists(path)` → 按**路径**取图标并按路径缓存；其余类型仍按扩展名（结果一致且能共享缓存），文件已删则退回扩展名图标。
+- `ForPath(path)` 语义不变（扩展名口径，剪贴板里路径可能已失效的场景继续用）。
+- `Folder()` 顺带改成 32×32 大图标（列表按 24/28 DIP 显示，16×16 放大发虚）。**注意签名 `FromShell(probe, attrs, useFileAttributes, small)` 的第三个参数不能传 false**：探针名 `directory` 是假名，走真实路径解析会失败 → 文件夹图标整个不显示（本轮实测踩到并修）。
+
+### ② 选择键与主功能对齐
+
+`FolderSearchView.OnPreviewKeyDown` 改成与主搜索同口径：`↓/↑`、`Ctrl+J/Ctrl+K` 逐步，`Ctrl+N/Ctrl+P`、`PgDn/PgUp` 翻 8 条；底部提示改「↑↓ / Ctrl+J K 选择 · Esc 关闭」。
+
+### ③ 三种收起情形：根因是窗口没真拿到前台
+
+**根因**：钩子回调是「资源管理器在前台」时弹的窗，本进程不在前台，`Activate()` 被系统静默拒绝 —— 窗口可见但键盘事件仍在前台程序那里，于是 Esc 收不掉、`Deactivated` 也永不触发（失焦也不收）。
+- `Native/Foreground.Force(hwnd)`（新增）：attach 输入队列 + 补一次 ALT 键事件绕过前台锁，20ms×3 采样验证（`Restore` 那套 500ms 采样不适合 UI 线程）。显示后先 `Force` 再 `Activate`。
+- `FolderSearchWindow` 加**前台看门狗**：200ms 轮询 `GetForegroundWindow() != 本窗口` 即 `Hide()`（显示后 300ms 宽限，避开焦点转移竞态）。这是双保险——`Deactivated` 只在真激活过才有效。
+- Esc 双路：视图自己 `PreviewKeyDown` 抛 `DismissRequested`（焦点在输入框/列表都生效）+ 窗口基类原有 `EscapePressed`。
+
+**探针实测**（`GetGUIThreadInfo(0)` 判前台，`SendInput` 发键，`PrintWindow` 截图）：`ours_active=True`（前台确实抢到了）→ Esc 后 `visible=False`；`SetForegroundWindow(Shell_TrayWnd)` 转移前台后 `visible=False`。修前 `GetForegroundWindow()` 在资源管理器前台时无法命中本窗，正是「三种情况都不收」的同源问题。
+
+### ④ 主搜索：绝对路径条目
+
+新增 `Core/PathQuery`（纯逻辑，可自测）：`TryParse` 只认「根路径 + 真实存在」，支持资源管理器「复制路径」带出的成对引号，排除 `C:` 这种还没输完的盘符；`BuildEntry` 造路径条目（`IsCommand` + `CommandId="path"`，`CommandArg` 区分 dir/file，文件带 `IconPath` 走图标缓存）；`BuildActions` 给动作表——目录 `open/打开目录`，文件 `open/打开文件` + `show-folder/打开文件所在目录`（id 复用应用条目的，App 分发不必新增分支）。
+- `SummonView.ComputeResults` 把路径条目排在最前（「我要去这个位置」的意图不该被同名应用模糊命中挤掉）。
+- `ItemVM.Icon` 类型放宽为 `ImageSource`：应用图标是 `BitmapImage`，目录条目要直接用 shell 的 `BitmapSource`。
+- `App.OnLaunchRequested` 新增 `path` 分支：目录在资源管理器打开、文件交给默认关联程序，成功后 `HideSummon(restoreFocus:false)`（不把刚打开的窗口压回后台）。
+- 新增调试开关 `--probe`：任意 `--debug` 视图改用 `.Probe` 单实例互斥体，可与用户正在运行的正式实例并存并截图（此前只有 `--folder-search` 有独立互斥体，主窗自验无法避开正式实例）。
+
+### 验证情况
+
+- selftest **131 全过**（新增 3 项：绝对路径判定、路径动作表、exe 图标按文件提取——后者转 BGRA32 逐像素比对真实 notepad.exe 图标与通用 exe 图标）。
+- 截图自验：快搜窗「p」命中 9 项，`pytools.exe` 显示橙色自带图标、`clipboard-history` 显示文件夹图标、Ctrl+J 三次从第 1 行移到第 4 行、Ctrl+N 翻到第 9 行；主搜索路径条目（目录 = 文件夹图标 / 文件 = 橙色图标）+ 动作面板「打开目录」/「打开文件 · 打开文件所在目录」。
+
+**待真机验收**：①资源管理器里按 `/` 弹窗、Esc 与点别处都收；②主搜索输绝对路径回车能打开；③`Ctrl+Enter` 动作面板两项都能执行（会真开资源管理器窗口）。
+
+**产物**：`dist/PyTools-2.2.4-dev2-win64.zip`（版本 2.2.4-dev2，未提交、未打 tag）。
+
+### ④ 改版：主搜索绝对路径 = 「列表即动作」（2026-11-30 用户定案）
+
+dev2 的「一条结果 + `Ctrl+Enter` 动作面板」被推翻：路径动作最多两个，塞进面板属过度设计；用户要求**每个动作直接占一行**，并且**路径不存在时也要给出口**（「留」）、**目录行加两个终端项**。
+
+行表（`PathQuery.BuildRows`，0～3 行，排在最前）：
+
+| 输入 | 行 |
+|---|---|
+| 存在的目录 | 打开目录 / 在 CMD 打开目录 / 在 PowerShell 打开目录 |
+| 存在的文件 | 打开文件 / 打开文件所在目录（`explorer /select,` 选中文件） |
+| 不存在、父目录存在 | 打开所在目录，副标题追加「（输入的路径不存在）」 |
+| 父目录也不存在 / 非根路径 / `C:` | 不出任何行 |
+
+实现要点：
+- `CommandArg` 兼作行 Kind：`dir` / `file` / `file-dir` / `missing-dir` / `cmd-dir` / `ps-dir`；`App.RunPathRow` 按 Kind 分发（`ShellWindows.OpenItem` / `OpenInExplorer` / `TerminalLauncher.Open*`），失败 toast 留在原地。
+- `file-dir` 行 `Path` 存文件（`/select` 依据）、`TargetPath` 存父目录（显示与回退）；`PathQuery.SubtitleOf` 负责「路径不存在」标注，`ItemVM.PathText` 对路径条目改走它。
+- `PathQuery.BuildActions` 恒空 → 路径行不再进动作面板，底部提示条「操作」段自动消失（`BuildAppActions` 里删除路径特例）。
+- **图标改同步取**：路径行不走 `IconCache.LoadAsync`——那条链存在「同路径已在加载时，新条目等不到回调」（`_inflight` 幂等返回，回调只投给旧条目），呼出→预填→重贴结果的连击正好命中，表现为「打开文件」行只显示首字头像。改用 `FileIcons.ForFileLarge`（32×32，按真实路径取，与 16×16 缓存键分开）。
+- **路径输入不出引擎兜底**（2026-11-30 用户反馈「输绝对路径不该冒谷歌搜索之类的选项」）：`ComputeResults` 里 `pathRows.Count > 0` 时跳过 `WebSearch.BuildFallbackEntries`。应用/工作流/命令仍参与（按名称匹配，路径串几乎不命中）；普通查询的引擎兜底行为不变（A/B 截图：同一份开网页搜索的配置，路径输入 5 行 → 3 行，`qzxw` 仍出 Google/百度）。
+
+**验证**：selftest 131 全过（路径两项重写为「行表」与「动作表为空」）；截图三帧（目录 3 行 / 文件 2 行含真实 exe 图标 / 不存在 1 行带标注）；执行链探针实跑「打开目录」与「打开文件所在目录」各开出一个资源管理器窗口（标题 = 临时目录名），事后只关掉自己开的那个。
+
+**版本号（2026-11-30 用户定案）**：本轮的「资源管理器当前目录快搜」+「主搜索绝对路径行」都属**新增用户可见能力**，按 `docs/conventions.md` 的语义化约定进 MINOR → 目标正式号 **2.3.0**；迭代期的 `2.2.4-dev1/dev2/dev3` 包全部作废，dev 包重出为 `2.3.0-dev1`。正式 `2.3.0` 仍只留给真机验证通过后的那次构建。
+
+### ⑤ 快搜选目录改为「在当前资源管理器窗口内跳转」（2026-11-30 用户试用 Listary 后提出）
+
+原实现选目录走 `ShellWindows.OpenItem` → 新开一个资源管理器窗口。用户要求对齐 Listary：**切到当前窗口**。
+
+- `ShellWindows.TryNavigate(hwnd, path)`：枚举 `Shell.Application.Windows()`（`Windows()` 是方法，GetProperty 会抛 `DISP_E_MEMBERNOTFOUND`），按 HWND 命中后用 **`Navigate2`（VARIANT URL）** 跳转，反射传 string 即可；窗口已关/不是资源管理器/导航抛异常均返回 false。
+- 来源窗口句柄：钩子命中时 `OpenFolderSearchForForeground` 本来就取过 `GetForegroundWindow()`，直接作为第三参传进 `FolderSearchWindow.ShowForDirectory(dir, pinyin, sourceExplorer)` 存下（`--folder-search` 自验入口传 `IntPtr.Zero`）。
+- `OnItemActivated`：**先 `Hide()` 再判**——本窗口收起后资源管理器回到前台，此时导航对用户就是「窗口内容变了」；目录且 `TryNavigate` 成功即返回，否则退回 `OpenItem` 新开窗口（来源窗口已关、或从 `--folder-search` 自验入口进来）。
+- 文件不受影响，始终交默认关联程序。
+
+**端到端探针验证**（真资源管理器 + 真键盘输入）：临时目录 `pyt-nav` 下建 `target-sub`，explorer 打开父目录 → 启动 `--probe` 实例装钩子 → `SetForegroundWindow` + `SendInput` 发 `/` → 快搜窗弹出 → 键入 `tar` → Enter。结果：**没有新开窗口**，来源窗口标题从 `pyt-nav` 变成 `target-sub`。反向也验了：从 `--folder-search` 入口（无来源窗口）选目录 → 正常新开一个 `target-sub` 窗口。
+
+### ⑥ `Ctrl+Enter` 强制新开窗口（2026-11-30 用户确认）
+
+⑤ 的原地跳转没有出口（想并排看两个目录时办不到），补一条并列键位：
+
+- `FolderSearchView.ItemActivated` 签名改为 `Action<string, bool>`（路径 + `forceNewWindow`）；`↵` 传 `isCtrl`（`Ctrl+Enter` → true），列表鼠标左键传 false（与 ↵ 同语义）。
+- `FolderSearchWindow.OnItemActivated`：`!forceNewWindow` 才尝试 `TryNavigate`；`forceNewWindow` 或来源窗口不可用时走 `ShellWindows.OpenItem` 新开窗口，并打一行 `folder search open in new window` 日志。
+- 底部提示条补「Ctrl+↵ 新窗口」；README 键位表补一行。
+
+**端到端对照验证**（同一临时目录 `pyt-ce\target-sub`，真资源管理器 + `SendInput`）：
+
+| 按键 | 新开窗口 | 来源窗口标题 |
+|---|---|---|
+| `Ctrl+Enter` | 1 个（`target-sub`） | 仍是 `pyt-ce` |
+| `Enter` | 0 个 | 变成 `target-sub` |
+
+两轮均 PASS；selftest 131 全过；截图确认提示条完整显示未被截断。
+
+**产物**：`dist/PyTools-2.3.0-dev3-win64.zip`（版本 2.3.0-dev3，未提交、未打 tag）。
+
+
+### ⑦ 原地跳转的导航通道：Navigate2 → IShellBrowser::BrowseObject（2.3.0-dev4）
+
+用户反馈「Listary 跳转后地址栏面包屑起点不变，PyTools 跳转后起点固定变成『此电脑』」，怀疑是导航通道不原生。
+
+- 新增 `Native/ShellBrowser.cs`：从 ShellWindows 的窗口对象 `QI IServiceProvider` → `QueryService(SID_STopLevelBrowser, IID_IShellBrowser)` → `IShellBrowser.BrowseObject(pidl, SBSP_SAMEBROWSER|SBSP_ABSOLUTE)`，PIDL 由 `SHParseDisplayName` 解析。这是 explorer 自己进文件夹用的同一个接口；`IWebBrowser2.Navigate2` 是 URL 导航，会重建视图。
+- `ShellWindows.TryNavigateWith(hwnd, path, strategy)`：自动 = BrowseObject → Navigate2 兜底；`strategy` 可强制 `nav2` / `browse`（诊断用，配合 `--nav-test=<strategy>|<hwnd>|<path>`，独立互斥体 `.NavTest`）。
+- 试过但**放弃**的通道：`ILFindLastID + SBSP_RELATIVE`（BrowseObject 返回 S_OK 却不导航）、`FolderItem.InvokeVerb("open")`（本机必新开窗口）、`Document.SelectItem + keybd_event Enter`（焦点不在列表则无反应）——三种均实测无效，已从代码中删除，只留 browse/nav2。
+
+**实测（2760px 宽窗口，地址栏整条可见）**：
+
+| 场景 | 面包屑 |
+|---|---|
+| 打开 `C:/` 不动 | 此电脑 > 本地磁盘 (C:) |
+| Navigate2 → `C:/Windows` | 此电脑 > 本地磁盘 (C:) > Windows |
+| BrowseObject → `C:/Windows` | 此电脑 > 本地磁盘 (C:) > Windows |
+| `/e,/root,C:/Users` 窗口 | 此电脑 > 本地磁盘 (C:) > 用户（`/root` 也不裁掉「此电脑」段） |
+
+⇒ 本机 Win11 的地址栏无论哪种导航都从「此电脑」铺起；窄窗口下（1280px）导航后会滚动掉开头几段，视觉上就是「起点变了」。**尚未复现用户描述的「Listary 起点不变」**，已请用户提供两张对比截图，等实际差异确认后再定方案。
+
+**产物**：`dist/PyTools-2.3.0-dev4-win64.zip`（版本 2.3.0-dev4，未提交、未打 tag）。
+
+### ⑧ 资源管理器窗口「出现在底下」：打开时机 + 抢前台（2.3.0-dev5）
+
+用户反馈：「复制磁盘路径打开文件目录的时候打开的文件资源浏览器会出现在底下」。**不是 explorer 的默认行为，是我们的打开方式问题**，两条叠加：
+
+1. `RunPathRow` 是「先 `Process.Start` 开 explorer，再 `HideSummon`」——建窗那一刻呼出壳还是 **Topmost 前台**，非 Topmost 的新窗口只能排它下面。
+2. `explorer.exe` 是**转发型进程**：我们 CreateProcess 出来的 explorer.exe 把请求甩给已在运行的 shell 后立刻退出，真正建窗的老进程没有继承前台授权（`AllowSetForegroundWindow` 只对直接子进程有效），它调 `SetForegroundWindow` 会被系统静默拒绝。双击资源管理器里的文件夹不受影响——那时 explorer 自己就是前台进程。
+   ⇒ 与 2026-11-27「设置窗跳到底层」同一类竞态，但 `ForceFrontOnce` 只作用于自己的 WPF 窗口，对别人的窗口无效。
+
+**改法（两处配合）**：
+
+- `ShellWindows.OpenExplorer(target, select)`：快照现有 `CabinetWClass`/`ExploreWClass` → 启动 explorer → **后台 STA 线程**轮询 ≤1.5s 找「新增的窗口」，400ms 仍无新窗口则按「窗口当前目录 == 目标目录」认领被复用的已开窗口 → `IsIconic` 先 `ShowWindow(SW_RESTORE)` → `Foreground.Force`；抢不到再补一拍 `HWND_TOPMOST`（跨进程版 `ForceFrontOnce`）。`/select` 场景按父目录比对。失败只落日志（回退到原行为）。
+- `Foreground.Holds(hwnd)`：Force 成功后隔 150ms 复核前台是否**仍然**是它——`AttachThreadInput` 解挂时前台会退回本进程的隐藏窗（探针实测 ~200ms 处出现过），跑掉了补一次 Force，否则用户看到「闪一下又没了」。
+- 所有资源管理器分支一律挂 `HideSummon(false, afterHide)`：壳真正隐藏后再开（`RunPathRow` 的 dir / file-dir / missing-dir、动作面板 `show-folder`、快搜 `Ctrl+Enter` 新开窗口）。壳已隐藏，故失败只能落日志（toast 用户看不见）。
+
+**实测（本机，探针脚本跑完即删）**：
+
+| 探针 | 做法 | 结果 |
+|---|---|---|
+| API 级 | notepad 占前台 → `--explorer-test=C:\Windows` | 首次到前台 ~560ms，此后稳定保持；中途那个「本进程隐藏窗」`IsWindowVisible=False`（131×36），无视觉闪烁 |
+| 端到端 | `--probe --debug --query=<文件>` → `↓` `Enter`（第二行「打开文件所在目录」） | 日志 `path row file-dir …(select)` → `summon hide elapsed=116ms` → `explorer front: …\PyTools2 (473ms)`；前台 401ms 起为 `CabinetWClass` 并保持到 4s |
+
+selftest 131 全过。新增探针开关 `--explorer-test=<路径>[|select]`（独立互斥体 `.ExplorerTest`，**故意放在 debug 分支之前**：不建任何窗口 → 本进程就是「不在前台」的后台进程，才能验出抢前台的成色）。
+
+**产物**：`dist/PyTools-2.3.0-dev5-win64.zip`（版本 2.3.0-dev5，未提交、未打 tag）。
+
+### 2.3.0 验收结论（2026-12-01）
+
+dev5 真机验收通过：路径行三类动作、动作面板「打开所在目录」、快搜 `Ctrl+Enter` 新开窗口均正常，资源管理器窗口到手即在前台。⑦ 的地址栏相对路径问题用户反馈「好像修复了」（本轮未改动 `TryNavigate`，疑为抢前台后地址栏重绘表现的旁证；若复现再按截图定方案）。
+
+版本进位 `2.3.0`，产物 `dist/PyTools-2.3.0-win64.zip`，**待发布**（本地已打 tag `v2.3.0`，等用户说「可以发布」再 push + 建 Release）。
+
+

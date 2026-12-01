@@ -144,5 +144,21 @@ namespace PyTools.Core
             if (top > maxTop) top = maxTop;
             return Tuple.Create(left, top);
         }
+
+        /// <summary>
+        /// 工作区右下角定位（2026-11-30 资源管理器快搜窗用）：按给定宽度与当前高度算左上角，右下留 margin。
+        /// 纯函数，单位与 work 一致（传 DIP 工作区即得 DIP）。窗口比工作区还大时贴住左上，
+        /// 保证左上角永远可见——快搜窗的高度随结果列表变化，调用方每次变化后重算即可保持「底边不动」。
+        /// </summary>
+        public static Tuple<double, double> BottomRightInWork(Rect work, double width, double height, double margin)
+        {
+            if (work.IsEmpty) return Tuple.Create(0.0, 0.0);
+            if (margin < 0) margin = 0;
+            var left = work.Right - width - margin;
+            var top = work.Bottom - height - margin;
+            if (left < work.Left) left = work.Left;
+            if (top < work.Top) top = work.Top;
+            return Tuple.Create(left, top);
+        }
     }
 }

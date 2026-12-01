@@ -19,11 +19,20 @@ namespace PyTools.Views
     public sealed class ItemVM : INotifyPropertyChanged, IBadgedItem
     {
         private string _badge = "";
-        private BitmapImage _icon;
+        private ImageSource _icon; // ImageSource：应用图标是 BitmapImage，路径条目的目录图标是 shell 取来的 BitmapSource
 
         public AppEntry Entry;
         public string Name { get { return Entry.Name; } }
-        public string PathText { get { return string.IsNullOrEmpty(Entry.TargetPath) ? Entry.Path : Entry.TargetPath; } }
+
+        /// <summary>副标题：路径条目走「目标路径（可能带路径不存在标注）」，其余仍为 TargetPath ?? Path。</summary>
+        public string PathText
+        {
+            get
+            {
+                if (PathQuery.IsPathEntry(Entry)) return PathQuery.SubtitleOf(Entry);
+                return string.IsNullOrEmpty(Entry.TargetPath) ? Entry.Path : Entry.TargetPath;
+            }
+        }
 
         /// <summary>内置工具矢量图标（按 IconKey 从应用资源取 Themes/Icons.xaml 的 Geometry；一次性，不变化）。</summary>
         public Geometry IconGeometry
@@ -47,7 +56,7 @@ namespace PyTools.Views
             get { return string.IsNullOrEmpty(Entry.Name) ? "" : Entry.Name.Substring(0, 1); }
         }
 
-        public BitmapImage Icon
+        public ImageSource Icon
         {
             get { return _icon; }
             set
@@ -474,18 +483,24 @@ namespace PyTools.Views
             pinyinEnabled = Index != null ? Index.PinyinEnabled : (Config != null && Config.PinyinSearch);
         }
 
-        /// <summary>纯计算（后台线程安全）：URL 直开 + 内置命令 + 工作流 + 应用 + 引擎兜底，顺序与 v1 一致。</summary>
+        /// <summary>纯计算（后台线程安全）：绝对路径条目 + URL 直开 + 内置命令 + 工作流 + 应用 + 引擎兜底，顺序与 v1 一致。</summary>
         private static List<AppEntry> ComputeResults(string query, AppIndex index, List<WorkflowDef> workflows,
             List<WebSearchEngine> engines, string defaultEngine, bool pinyinEnabled)
         {
             var list = new List<AppEntry>(64);
+            // 绝对路径（2026-11-30，第二版「列表即动作」）：输入磁盘路径时把每个动作摊成一行排在最前——
+            // 这是「我要去这个位置」的明确意图，不该被同名应用的模糊命中挤下去
+            var pathRows = PathQuery.BuildRows(query);
+            list.AddRange(pathRows);
             if (WebSearch.IsUrl(query)) list.Add(WebSearch.BuildUrlEntry(query)); // 不受网页搜索开关控制（2026-11-19 定稿）
             foreach (var command in BuiltinCommands.MatchAll(query)) list.Add(command);
             if (workflows != null)
                 foreach (var entry in WorkflowCatalog.BuildEntries(workflows, query, pinyinEnabled)) list.Add(entry);
             if (index != null)
                 foreach (var entry in index.Filter(query)) list.Add(entry);
-            if (engines != null)
+            // 网页搜索引擎兜底：路径输入下整段不出（2026-11-30 用户反馈「输绝对路径不该冒谷歌搜索之类的选项」）。
+            // 应用/工作流/命令仍参与——它们按名称精确或包含匹配，路径串几乎不会命中，留着不碍事。
+            if (engines != null && pathRows.Count == 0)
                 foreach (var entry in WebSearch.BuildFallbackEntries(engines, defaultEngine, query)) list.Add(entry);
             return list;
         }
@@ -533,6 +548,16 @@ namespace PyTools.Views
             foreach (var vm in _items)
             {
                 if (vm.Icon != null) continue;
+                // 路径条目：图标一律同步取（目录 = 文件夹图标，「打开文件」= 按真实文件读 32×32 大图标）。
+                // 不走 IconCache 异步链：那条链有「同路径已在加载时新条目等不到回调」的竞争，
+                // 调用链（呼出 → 预填 → 重贴结果）恰好会把首次请求挂在旧条目上，图标就永远空着。
+                if (PathQuery.IsPathEntry(vm.Entry))
+                {
+                    vm.Icon = PathQuery.IsFolderRow(vm.Entry)
+                        ? FileIcons.Folder()
+                        : FileIcons.ForFileLarge(vm.Entry.IconPath);
+                    continue;
+                }
                 var cached = Index != null ? Index.Icons.GetCached(vm.Entry.IconPath) : null;
                 if (cached != null) { vm.Icon = cached; continue; }
                 if (Index == null || vm.Entry.IconPath.Length == 0) continue;
@@ -611,7 +636,8 @@ namespace PyTools.Views
         /// <summary>应用条目的动作表（v1 createAppActions 七项 + 移除登记，2026-10-30 用户确认）。</summary>
         private static List<ActionItem> BuildAppActions(AppEntry target)
         {
-            // 内置命令条目没有应用动作（工具自带动作面板，M4）；提示条据此自动不显示「操作」段
+            // 内置命令条目没有应用动作（工具自带动作面板，M4）；提示条据此自动不显示「操作」段。
+            // 绝对路径条目也一样：动作已经摊进列表行（2026-11-30 第二版），不再进动作面板。
             if (target == null || target.IsCommand) return new List<ActionItem>();
 
             var items = new List<ActionItem>

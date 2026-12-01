@@ -200,10 +200,14 @@ namespace PyTools.Core
                 return (report.Restored && report.Attempts == 0) ? null : "attempts=" + report.Attempts;
             }));
 
-            results.Add(Test("前台 capture：可获取句柄（可能为 0）", () =>
+            results.Add(Test("前台 capture：句柄合法（空会话为 0 属正常）", () =>
             {
+                // 注释与实现曾有矛盾：本意是「空会话句柄 0 合法」，实现却把 0 判成失败，
+                // 于是在锁屏 / 无前台窗口时整份自测报红（2026-11-30 修）。
                 var handle = Foreground.Capture();
-                return handle == IntPtr.Zero ? "(空会话，句柄为 0，合法)" : null;
+                if (handle == IntPtr.Zero) return null;
+                var tid = NativeMethods.GetWindowThreadProcessId(handle, IntPtr.Zero);
+                return tid != 0 ? null : "句柄无法解析到线程：" + handle;
             }));
 
             // ---- M2a 启动器 ----
@@ -2154,6 +2158,178 @@ namespace PyTools.Core
                 finally { try { File.Delete(path); } catch { } }
             }));
 
+            results.Add(Test("快搜：过滤（空查询/精确/前缀/包含/目录优先）", () =>
+            {
+                var dir = Path.Combine(Path.GetTempPath(), "pytools-selftest-fs-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllText(Path.Combine(dir, "alpha.txt"), "x");
+                    Directory.CreateDirectory(Path.Combine(dir, "alpine"));
+                    File.WriteAllText(Path.Combine(dir, "beta.log"), "x");
+
+                    var all = FolderSearch.Load(dir, false);
+                    if (all.Count != 3) return "枚举数量不符：" + all.Count;
+
+                    if (FolderSearch.Filter(all, "", false).Count != 0) return "空查询应返回空表";
+
+                    var exact = FolderSearch.Filter(all, "alpha.txt", false);
+                    if (exact.Count != 1 || exact[0].Name != "alpha.txt") return "精确匹配不符";
+
+                    var prefix = FolderSearch.Filter(all, "alp", false);
+                    if (prefix.Count != 2) return "前缀匹配应为 2 项，实际 " + prefix.Count;
+                    if (!prefix[0].IsDirectory) return "同分时应目录优先（alpine）";
+
+                    if (FolderSearch.Filter(all, "eta", false).Count != 1) return "包含匹配失败";
+                    if (FolderSearch.Filter(all, "zzz", false).Count != 0) return "无匹配应返回空表";
+                    return null;
+                }
+                finally { try { Directory.Delete(dir, true); } catch { } }
+            }));
+
+            results.Add(Test("快搜：拼音首字母匹配（开关生效）", () =>
+            {
+                if (!Pinyin.Ready) return null; // 拼音表不可用时跳过（不算失败）
+                var dir = Path.Combine(Path.GetTempPath(), "pytools-selftest-fsp-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(Path.Combine(dir, "报告"));
+                    var all = FolderSearch.Load(dir, true);
+                    if (all.Count != 1) return "枚举数量不符：" + all.Count;
+                    if (all[0].Initials.Count == 0) return "未生成拼音首字母";
+
+                    var key = all[0].Initials[0];
+                    if (string.IsNullOrEmpty(key)) return "首字母串为空";
+                    var head = key.Substring(0, 1);
+
+                    if (FolderSearch.Filter(all, head, true).Count != 1) return "拼音开时应能匹配 " + head;
+                    if (FolderSearch.Filter(all, head, false).Count != 0) return "拼音关时不应匹配首字母";
+                    return null;
+                }
+                finally { try { Directory.Delete(dir, true); } catch { } }
+            }));
+
+            results.Add(Test("快搜：右下角定位（正常/过宽贴左/过高贴顶/空工作区）", () =>
+            {
+                var work = new Rect(100, 50, 1000, 800);
+                var pos = ScreenLayout.BottomRightInWork(work, 400, 300, 16);
+                if (Math.Abs(pos.Item1 - (work.Right - 400 - 16)) > 0.01) return "left 不符：" + pos.Item1;
+                if (Math.Abs(pos.Item2 - (work.Bottom - 300 - 16)) > 0.01) return "top 不符：" + pos.Item2;
+
+                if (ScreenLayout.BottomRightInWork(work, 2000, 300, 16).Item1 != work.Left)
+                    return "超宽时应贴工作区左缘";
+                if (ScreenLayout.BottomRightInWork(work, 400, 2000, 16).Item2 != work.Top)
+                    return "超高时应贴工作区顶边";
+
+                var empty = ScreenLayout.BottomRightInWork(Rect.Empty, 400, 300, 16);
+                if (empty.Item1 != 0 || empty.Item2 != 0) return "空工作区应返回 (0,0)";
+                return null;
+            }));
+
+            results.Add(Test("快搜：触发判定（裸 / + 资源管理器 + 非输入框）", () =>
+            {
+                const uint slash = 0xBF;
+                if (!ExplorerSlashHook.ShouldTrigger(slash, false, false, false, false, "CabinetWClass", "DirectUIHWND"))
+                    return "资源管理器文件列表里的裸 / 应接管";
+                if (ExplorerSlashHook.ShouldTrigger(slash, false, false, false, true, "CabinetWClass", "DirectUIHWND"))
+                    return "Shift+/ 是问号，应放行";
+                if (ExplorerSlashHook.ShouldTrigger(slash, true, false, false, false, "CabinetWClass", "DirectUIHWND"))
+                    return "Ctrl+/ 应放行";
+                if (ExplorerSlashHook.ShouldTrigger(slash, false, true, false, false, "CabinetWClass", "DirectUIHWND"))
+                    return "Alt+/ 应放行";
+                if (ExplorerSlashHook.ShouldTrigger(slash, false, false, true, false, "CabinetWClass", "DirectUIHWND"))
+                    return "Win+/ 应放行";
+                if (ExplorerSlashHook.ShouldTrigger(slash, false, false, false, false, "Notepad", ""))
+                    return "非资源管理器前台应放行";
+                if (ExplorerSlashHook.ShouldTrigger(slash, false, false, false, false, "CabinetWClass", "Edit"))
+                    return "焦点在地址栏/搜索框时应放行";
+                if (ExplorerSlashHook.ShouldTrigger(0x41, false, false, false, false, "CabinetWClass", "DirectUIHWND"))
+                    return "非 / 键应放行";
+                return null;
+            }));
+
+            results.Add(Test("路径条目：行表（目录 3 行 / 文件 2 行 / 不存在 → 父目录 / 非路径不出行）", () =>
+            {
+                var dir = Path.Combine(Path.GetTempPath(), "pytools-selftest-pq-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    var file = Path.Combine(dir, "note.txt");
+                    File.WriteAllText(file, "x");
+
+                    // 目录：打开目录 + 两个终端
+                    var dirRows = PathQuery.BuildRows(dir);
+                    if (dirRows.Count != 3) return "目录应有 3 行，实际 " + dirRows.Count;
+                    if (dirRows[0].Name != "打开目录" || dirRows[0].CommandArg != PathQuery.KindDirectory)
+                        return "首行应为「打开目录」";
+                    if (dirRows[1].Name != "在 CMD 打开目录" || dirRows[1].CommandArg != PathQuery.KindCmd)
+                        return "次行应为「在 CMD 打开目录」";
+                    if (dirRows[2].Name != "在 PowerShell 打开目录" || dirRows[2].CommandArg != PathQuery.KindPowershell)
+                        return "末行应为「在 PowerShell 打开目录」";
+                    foreach (var row in dirRows)
+                        if (!PathQuery.IsPathEntry(row) || PathQuery.TargetOf(row) != dir)
+                            return "目录各行都应指向该目录";
+
+                    // 文件：打开文件 + 所在目录（后者 Path 存文件，TargetPath 存父目录）
+                    var fileRows = PathQuery.BuildRows(file);
+                    if (fileRows.Count != 2) return "文件应有 2 行，实际 " + fileRows.Count;
+                    if (fileRows[0].Name != "打开文件" || fileRows[0].CommandArg != PathQuery.KindFile)
+                        return "首行应为「打开文件」";
+                    if (fileRows[0].IconPath != file) return "「打开文件」行应带图标路径";
+                    if (PathQuery.IsFolderRow(fileRows[0])) return "「打开文件」行不应取文件夹图标";
+                    if (fileRows[1].Name != "打开文件所在目录" || fileRows[1].CommandArg != PathQuery.KindFileDir)
+                        return "次行应为「打开文件所在目录」";
+                    if (PathQuery.TargetOf(fileRows[1]) != dir || fileRows[1].Path != file)
+                        return "所在目录行应「显示父目录 + 记住文件」";
+                    if (!PathQuery.IsFolderRow(fileRows[1])) return "所在目录行应取文件夹图标";
+
+                    // 带引号（资源管理器「复制路径」）：同样识别
+                    if (PathQuery.BuildRows("\"" + file + "\"").Count != 2) return "带引号的路径应脱壳后识别";
+
+                    // 不存在但父目录在：一行「打开所在目录」，副标题标注路径不存在
+                    var missingRows = PathQuery.BuildRows(Path.Combine(dir, "nope.txt"));
+                    if (missingRows.Count != 1) return "不存在的路径应给 1 行（打开所在目录），实际 " + missingRows.Count;
+                    if (missingRows[0].CommandArg != PathQuery.KindMissingDir) return "不存在路径的行应为 missing-dir";
+                    if (PathQuery.TargetOf(missingRows[0]) != dir) return "不存在路径应落到父目录";
+                    if (PathQuery.SubtitleOf(missingRows[0]).IndexOf("路径不存在", StringComparison.Ordinal) < 0)
+                        return "不存在路径的副标题应标注「路径不存在」";
+
+                    // 非路径 / 半截盘符 / 父目录也没有：不出行
+                    if (PathQuery.BuildRows("notepad").Count != 0) return "普通查询词不应出路径行";
+                    if (PathQuery.BuildRows("C:").Count != 0) return "盘符单独输入不应出路径行";
+                    if (PathQuery.BuildRows(Path.Combine(dir, "nope", "x.txt")).Count != 0)
+                        return "父目录不存在的路径不应出路径行";
+                    return null;
+                }
+                finally { try { Directory.Delete(dir, true); } catch { } }
+            }));
+
+            results.Add(Test("路径条目：动作表为空（动作已摊进列表行，不再进 Ctrl+Enter 面板）", () =>
+            {
+                var entry = new AppEntry
+                {
+                    Name = "打开目录",
+                    Path = @"C:\Windows",
+                    TargetPath = @"C:\Windows",
+                    IsCommand = true,
+                    CommandId = PathQuery.CommandId,
+                    CommandArg = PathQuery.KindDirectory
+                };
+                if (!PathQuery.IsPathEntry(entry)) return "路径行未标记为路径条目";
+                if (PathQuery.BuildActions(entry).Count != 0) return "路径条目不应再有动作面板项";
+                return null;
+            }));
+
+            results.Add(Test("图标：可执行文件按文件自身提取（不是通用 exe 图标）", () =>
+            {
+                var exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "notepad.exe");
+                if (!File.Exists(exe)) return null; // 环境没有 notepad：跳过，不算失败
+                var real = FileIcons.ForFile(exe);
+                var generic = FileIcons.ForPath("probe.exe");
+                if (real == null || generic == null) return null;
+                return SamePixels(real, generic) ? "exe 图标仍是通用图标（未按文件提取）" : null;
+            }));
+
             var failed = 0;
             var lines = new List<string>();
             foreach (var r in results)
@@ -2196,6 +2372,22 @@ namespace PyTools.Core
                 encoder.Save(stream);
                 return stream.ToArray();
             }
+        }
+
+        /// <summary>两张图标是否像素级相同（尺寸不同即不同）。图标取自 shell，转 BGRA32 后逐字节比对。</summary>
+        private static bool SamePixels(BitmapSource a, BitmapSource b)
+        {
+            if (a.PixelWidth != b.PixelWidth || a.PixelHeight != b.PixelHeight) return false;
+            var left = new FormatConvertedBitmap(a, PixelFormats.Bgra32, null, 0);
+            var right = new FormatConvertedBitmap(b, PixelFormats.Bgra32, null, 0);
+            var stride = left.PixelWidth * 4;
+            var leftBytes = new byte[stride * left.PixelHeight];
+            var rightBytes = new byte[stride * right.PixelHeight];
+            left.CopyPixels(leftBytes, stride, 0);
+            right.CopyPixels(rightBytes, stride, 0);
+            for (var i = 0; i < leftBytes.Length; i++)
+                if (leftBytes[i] != rightBytes[i]) return false;
+            return true;
         }
 
         private static Result Test(string name, Func<string> body)

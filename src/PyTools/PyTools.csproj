@@ -77,6 +77,10 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="Views\FolderSearchView.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
     <Page Include="Views\ActionPanel.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -133,6 +137,10 @@
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
+    <Page Include="Windows\FolderSearchWindow.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
   </ItemGroup>
   <ItemGroup>
     <Compile Include="App.xaml.cs">
@@ -172,10 +180,15 @@
     <Compile Include="Core\TextFileLoader.cs" />
     <Compile Include="Core\WebSearch.cs" />
     <Compile Include="Core\Workflow.cs" />
+    <Compile Include="Core\FolderSearch.cs" />
+    <Compile Include="Core\PathQuery.cs" />
     <Compile Include="Native\NativeMethods.cs" />
     <Compile Include="Native\HotkeyParser.cs" />
     <Compile Include="Native\Foreground.cs" />
     <Compile Include="Native\ShellLink.cs" />
+    <Compile Include="Native\ExplorerSlashHook.cs" />
+    <Compile Include="Native\ShellBrowser.cs" />
+    <Compile Include="Native\ShellWindows.cs" />
     <Compile Include="Tray\TrayController.cs" />
     <Compile Include="Windows\SummonWindowBase.cs" />
     <Compile Include="Windows\SummonWindow.xaml.cs">
@@ -241,6 +254,14 @@
     <Compile Include="Views\DiffTextBlock.cs" />
     <Compile Include="Views\ClipboardView.xaml.cs">
       <DependentUpon>ClipboardView.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Views\FolderSearchView.xaml.cs">
+      <DependentUpon>FolderSearchView.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Windows\FolderSearchWindow.xaml.cs">
+      <DependentUpon>FolderSearchWindow.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Views\ListBadgeHelper.cs" />
