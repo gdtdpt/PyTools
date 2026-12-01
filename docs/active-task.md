@@ -1455,3 +1455,9 @@ Release 地址：https://github.com/gdtdpt/PyTools/releases/tag/v2.4.0
 - `AssemblyInformationalVersion` 去后缀进位 `2.4.1`，构建 + selftest 149 全过，exe 内嵌版本串已核实。
 - 产物 `dist/PyTools-2.4.1-win64.zip`（313539 B），发布说明 `dist/release-notes-2.4.1.md`；`docs/release-notes.md`、`docs/v2-plan.md` 同步。
 - 远端 `v2.4.1` tag 已查无占用。**本地 tag v2.4.1，未推送、未建 Release，等用户说「可以发布」**。
+
+### 2.4.1 发布（2026-12-01）
+
+用户确认「可以发布」。远端复查 `v2.4.1` 无占用（网络抖动 4 次后拿到真实结果）；推送 `main 2cac92b..85371ed` 与 tag `v2.4.1`（第 2 次尝试成功）；
+GitHub Release 一次建成：https://github.com/gdtdpt/PyTools/releases/tag/v2.4.1 ，附件 `PyTools-2.4.1-win64.zip`（313539 B，与本地一致，非 draft）。
+状态回填（本节 + v2-plan）随发布提交推送。
