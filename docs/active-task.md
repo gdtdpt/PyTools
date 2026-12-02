@@ -1545,3 +1545,96 @@ GitHub Release 一次建成：https://github.com/gdtdpt/PyTools/releases/tag/v2.
 | 时间 | 状态 | 说明 |
 |---|---|---|
 | 2026-12-01 | 方案已确认 | Raycast 调研 → P0/P1/P2 分期 → 别名/清单形态/恢复语义/图标逐项定稿 |
+| 2026-12-01 | 编码完成，待真机验收 | 步骤 1~7 全部落地；selftest 152 全过；探针截图自验通过（清单形态/过滤态/灰置/徽标） |
+| 2026-12-01 | dev 包已出 | `AssemblyInformationalVersion=2.5.0-dev1`，产物 `dist/PyTools-2.5.0-dev1-win64.zip`（318237 B，exe+README），selftest 152 全过；不打 tag、不写 release-notes，验收后去后缀进位 2.5.0 |
+
+### 实现记录（2026-12-01）
+
+- `Native/NativeMethods.cs`：补 IsWindowVisible / IsWindow / GetWindowText / GetWindowLong(WS_EX_TOOLWINDOW) /
+  DwmGetWindowAttribute(EXTENDED_FRAME_BOUNDS + CLOAKED 两个重载) / IsZoomed / GetWindowThreadProcessId(out pid) 重载 /
+  OpenProcess + OpenProcessToken + GetTokenInformation(TokenElevation) + CloseHandle（提权预检）。
+- `Core/WindowArrange.cs`（新）：ModeAliases=win/窗口；五动作 id；快照表（每窗口一层，`StoreSnapshot` 仅首次排布存、
+  `TrySwapSnapshot` 互换两态、ClearSnapshot 自测清理）；`BuildRows(target,title,filter)` 信息行+五动作行（过滤收信息行、
+  无快照恢复行 Disabled）；`Precheck`（已关闭/提权/全屏/无快照，壳开着时拦→toast）；`Execute`（最小化/系统最大化先
+  SW_RESTORE；DWM 真实边界 + 不可见边偏移补偿后 SetWindowPos；居中保尺寸；物理像素）。
+- `Core/AppEntry.cs`：加 `Disabled`（灰置行）；`Views/SummonView`：ItemVM.RowOpacity 计入 Disabled；Windows 清单态
+  （EnterWindowsMode/ApplyModeChrome/RefreshModeList 分支，初始选中跳过信息行落到第一动作行）；UpdateHintBar 徽标
+  「窗口」（首版漏了这条 else 链，探针截图发现已补）；主搜索整串 `win`/`窗口` 出入口行、引擎兜底排除。
+- `App.xaml.cs`：ShowShell 抓前台时推 `_view.WindowsTarget`；路由 win-browse/win-info/IsArrangeAction；
+  `RunWindowArrangeAction`：Precheck 拦截在壳内 toast → `HideSummon(true, afterHide)`（焦点先恢复给目标窗口，
+  afterHide 里再落位，几何不动焦点）；探针 `--win-list`（须配 `--probe --debug`，与 fav/wf 同款）。
+- `Themes/Icons.xaml`：Icon.WinLeft/WinRight/WinMax/WinCenter/WinRestore 五个双矩形线稿（恢复=角框+回卷箭头）。
+- 自测 152 全过（+3：别名与入口行 / 清单行表+快照互换两态 / 五图标资源键）。
+- 探针踩坑：FindWindowW 按标题找「PyTools.Summon」会命中用户真实实例（同标题），必须 EnumWindows 按 PID 挑；
+  `--win-list` 必须配 `--debug`（调试块整体门控）；遗留 .Probe 进程会占互斥体吞掉新探针（转发后 rc=0 退出）。
+
+### 待真机验收（用户执行）
+
+1. 对一个普通窗口（如记事本）：呼出 → `win␣` 进清单，首行副标题 = 呼出前焦点窗口标题；
+2. `win 左` 只剩左半屏，回车：窗口贴工作区左半（边缘无可见缝隙、不压任务栏），且目标窗口回前台；
+3. 依次 左半 → 最大化 → 恢复：恢复回到「左半前」的原始位置；再按一次恢复回到最大化（两态切换）；
+4. 居中：尺寸不变挪到工作区中央；
+5. 最小化的窗口：呼出排布 → 先还原再落位；系统最大化的窗口：先还原成普通态再贴半屏；
+6. 管理员运行的窗口（如任务管理器）：toast「窗口以管理员权限运行，无法排布」，壳不收；
+7. 多屏：把窗口挪到副屏再排布 → 按**副屏**工作区落位；
+8. `Esc` 退回普通搜索；上下键回环 + 循环提示照常；`Ctrl+Enter` 不弹动作面板（win 行无动作）。
+
+### 验收反馈返工（2026-12-01，dev2）
+
+用户看了 dev1 的清单形态提三条：
+
+1. **信息行应用名在前**：`排布当前窗口：pytools` 不友好。改为 `排布当前窗口：应用名 — 窗口标题`
+   （`WindowArrange.TargetAppName` = QueryFullProcessImageNameW，QUERY_LIMITED 权限面对提权进程也放行；
+   去路径去 .exe；应用名与标题相同或标题空时去重/只亮应用）。应用名读不到回落纯标题。
+2. **最大化后「居中」是空操作**：`FillsWorkArea`（DWM 边界 vs 工作区 ±8px 物理容差，或 IsZoomed）判定已铺满 →
+   居中行灰置（Disabled，行透明度 0.45），不再「点了没反应」。伪句柄/读不到几何按可居中处理。
+3. **图标实线/虚线区分 + 圆角**：外框（桌面/屏幕）实线圆角 r=1.5，内框（窗口目标区域）**虚线**圆角 r=1
+   ——虚线用几何线段模拟（StreamGeometry 单 Path 无 DashStyle，模板零改动），段长按边长自适应分，
+   圆角弧实线连接虚线边。恢复图标保留回卷箭头（实线）+ 虚线小框。
+
+探针截图确认三处生效（虚线在 24 网格清晰可辨）。dev1 包作废删除，重出 `2.5.0-dev2`（318968 B）；selftest 152 全过。
+
+### 验收反馈返工第二轮（2026-12-01，dev3）
+
+1. **虚线断点加密**：周期 4.0→2.5、间隙 1.7→1.1、短边至少 2 段——此前 6.5 单位短边只出 2 段（1 处断点），
+   小尺寸下读不出虚线；恢复图标同款受益（6.5×7 小框此前近乎实线）。
+2. **排布目标排除 PyTools 自身**：`WindowArrange.ResolveTarget(foreground)`——前台是自己进程的窗口
+   （焦点恢复残留）或无效句柄时，EnumWindows 按 Z 序自顶向下找最近的非本进程窗口
+   （可见 + 未 cloak + 非工具窗 + 有标题）；找不到候选原样返回。接入点在 `ShowShell` 抓前台处，
+   焦点恢复目标与排布目标同步获益（焦点还给那个外部窗口，而不是自己）。
+   探针实测解析出 WorkBuddy-app — WorkBuddy（外部窗口）；顺带验证最大化窗口的居中/恢复双灰置正确。
+3. dev2 包作废删除，重出 `2.5.0-dev3`（319468 B）；selftest 152 全过（ResolveTarget 不指向自己进程的断言）。
+
+### 验收反馈返工第三轮（2026-12-01，dev4）
+
+**信息行取消，说明进 placeholder**（用户：首行不可选也无功能很怪，全部选项应可操作）：
+
+- `WindowArrange.BuildRows(target, filter)`：签名去 title 参数、删信息行，清单恒为五个实动作行；
+  `IdInfo` 常量与 App 路由的信息行分支一并删除。
+- 新增 `WindowArrange.InfoLine(target)`：返回「排布当前窗口：应用名 — 窗口标题」（超 40 字截断加省略号），
+  SummonView Windows 态写入 `PART_Placeholder`——空过滤时可见（替代信息行位置），打字即隐藏（覆盖式 placeholder 口径）。
+- 初始选中自然落在第一行（左半屏），原「跳过信息行选 1」逻辑删除。
+- 自测改为五动作口径（5 行 / 顺序 / 灰置 / InfoLine 前缀断言）；selftest 152 全过。
+- 探针截图：空过滤 placeholder 亮目标窗口说明 + 五行全动作 + 居中/恢复灰置正确；过滤「左」placeholder 隐藏只剩左半屏行。
+- dev3 包作废删除，重出 `2.5.0-dev4`（319404 B）。
+
+### 验收反馈返工第四轮（2026-12-01，dev5）
+
+**排布动作支持英文别名过滤**（用户：清单里的选项要能被英文命中——left/right/maxscreen/center 等）：
+
+- `WindowArrange.AddAction` 增加 `aliases` 参数，过滤口径改为「中文标题或任一英文别名包含过滤词（不区分大小写）」：
+  左半屏 left/lhalf；右半屏 right/rhalf；最大化 max/maximize/fullscreen/full/maxscreen；居中 center/middle；
+  恢复 restore/revert/undo。中文过滤不受影响。
+- **副标题带英文提示**（别名要让人看得见才能用上）：「贴靠当前屏幕工作区左半（left）」「铺满工作区…· max / fullscreen」
+  「保持尺寸，移到工作区中央（center）」「回到排布前的位置（restore）」。
+- 自测补 6 组英文别名命中断言；selftest 152 全过。探针截图：过滤 `left` 只剩左半屏、副标题英文提示可见。
+- dev4 包作废删除，重出 `2.5.0-dev5`（319823 B）。
+
+### 验收反馈返工第五轮（2026-12-01，别名裁撤）
+
+**每个动作只保留最左一个英文别名**（用户：别名太多了匹配不精确——如 `full` 会把「铺满工作区」副标题也误命中，多词集合让过滤结果不可预期）：
+
+- 定稿别名表：左半屏 `left`；右半屏 `right`；最大化 `max`；居中 `center`；恢复 `restore`。
+- `lhalf`/`rhalf`/`maximize`/`fullscreen`/`full`/`maxscreen`/`middle`/`revert`/`undo` 全部裁撤；
+  最大化副标题「…· max / fullscreen」同步改为「…· max」。中文过滤不受影响。
+- 自测改：5 组保留别名命中断言 + 9 个已裁撤别名不再命中断言。

@@ -25,6 +25,15 @@ namespace PyTools.Native
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
 
+        /// <summary>同上，但按 out 取回 PID（窗口排布的提权检测用；原 IntPtr 重载留给既有调用方）。</summary>
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        /// <summary>窗口是否处于系统最大化态（排布前先还原，否则 SetWindowPos 落位会被最大化几何顶回）。</summary>
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsZoomed(IntPtr hWnd);
+
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -153,5 +162,63 @@ namespace PyTools.Native
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        // ---- 窗口排布（2026-12-01 P0：呼出前焦点窗口的五个排布动作）----
+
+        /// <summary>窗口是否可见（WS_VISIBLE；cloaked 但未隐藏的 UWP 仍会返回 true，需配合 DWMWA_CLOAKED）。</summary>
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        /// <summary>句柄是否仍指向一个存活窗口（排布执行前复查：呼出期间目标可能已被关掉）。</summary>
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        /// <summary>GWL_EXSTYLE 读取：WS_EX_TOOLWINDOW（0x80）过滤用。</summary>
+        public const int GWLEXStyle = -20;
+        public const uint WSEXToolWindow = 0x00000080;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        // dwmapi：真实边界（避开 GetWindowRect 的不可见阴影边）与 cloak 状态
+        public const int DwmwaExtendedFrameBounds = 9;
+        public const int DwmwaCloaked = 14;
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out NativeRect pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int pvAttribute, int cbAttribute);
+
+        // 提权检测（UIPI 预检，2026-12-01）：OpenProcess 用 QUERY_LIMITED 对提权进程也放行，
+        // 拿 token 查 TokenElevation——被 UIPI 拒绝的排布提前拦下，壳不用藏起来再失败。
+        public const uint ProcessQueryLimitedInformation = 0x1000;
+        public const int TokenElevation = 20;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        // 进程可执行名（窗口排布信息行：先亮应用再亮窗口标题，2026-12-01）。
+        // QUERY_LIMITED 对提权进程也放行，名字读得到（提权检测同款权限面）。
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetTokenInformation(IntPtr tokenHandle, int tokenInformationClass, out uint tokenInformation, uint tokenInformationLength, out uint returnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
     }
 }

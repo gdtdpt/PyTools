@@ -59,7 +59,8 @@ namespace PyTools.Views
             get { return Favorites.IsKind(Entry, Favorites.KindItem) && !Favorites.Exists(Entry.Path); }
         }
 
-        public double RowOpacity { get { return IsDeadLink ? 0.45 : 1.0; } }
+        /// <summary>置灰行：失效收藏条目，或显式 Disabled（窗口排布的「恢复」无快照时）。</summary>
+        public double RowOpacity { get { return IsDeadLink || (Entry != null && Entry.Disabled) ? 0.45 : 1.0; } }
 
         /// <summary>内置工具矢量图标（按 IconKey 从应用资源取 Themes/Icons.xaml 的 Geometry；一次性，不变化）。</summary>
         public Geometry IconGeometry
@@ -317,14 +318,19 @@ namespace PyTools.Views
 
         private SummonListMode _listMode;
 
-        private enum SummonListMode { None, Favorites, Workflows }
+        private enum SummonListMode { None, Favorites, Workflows, Windows }
 
-        /// <summary>当前是否处在收藏 / 工作流的清单态（不等于组视图：组视图另由 _favGroup 标记）。</summary>
+        /// <summary>当前是否处在收藏 / 工作流 / 窗口排布的清单态（不等于组视图：组视图另由 _favGroup 标记）。</summary>
         public bool InModeList { get { return _listMode != SummonListMode.None; } }
 
         public void EnterFavoritesMode(string filter) { EnterModeList(SummonListMode.Favorites, filter); }
 
         public void EnterWorkflowsMode(string filter) { EnterModeList(SummonListMode.Workflows, filter); }
+
+        /// <summary>排布目标窗口（呼出前焦点窗口）：App 在 ShowShell 抓前台时推入，EnterWindowsMode 消费。</summary>
+        public IntPtr WindowsTarget { get; set; }
+
+        public void EnterWindowsMode(string filter) { EnterModeList(SummonListMode.Windows, filter); }
 
         private void EnterModeList(SummonListMode mode, string filter)
         {
@@ -378,6 +384,14 @@ namespace PyTools.Views
                 ModeBadge.Visibility = Visibility.Visible;
                 ModeBadgeText.Text = "工作流";
             }
+            else if (_listMode == SummonListMode.Windows)
+            {
+                // 信息行的去向（2026-12-01 验收反馈）：目标窗口说明进 placeholder，清单里全是实动作；
+                // 空过滤时可见，打字即隐藏（覆盖式 placeholder 口径）
+                PART_Placeholder.Text = WindowArrange.InfoLine(WindowsTarget);
+                ModeBadge.Visibility = Visibility.Visible;
+                ModeBadgeText.Text = "窗口";
+            }
         }
 
         /// <summary>清单态行表：收藏 → 新建行 + 组（可过滤）；工作流 → 管理行 + 流程（可过滤）。</summary>
@@ -392,6 +406,10 @@ namespace PyTools.Views
             if (_listMode == SummonListMode.Favorites)
             {
                 rows = Favorites.BuildGroupRows(Favs, query);
+            }
+            else if (_listMode == SummonListMode.Windows)
+            {
+                rows = WindowArrange.BuildRows(WindowsTarget, query);
             }
             else
             {
@@ -413,6 +431,7 @@ namespace PyTools.Views
             var emptyFavorites = Favs == null || Favs.Groups.Count == 0;
             EmptyHint.Text = _listMode == SummonListMode.Favorites
                 ? (emptyFavorites ? "还没有收藏夹 — 用「新建收藏夹」建一个，再把文件拖进去" : "无匹配收藏夹")
+                : _listMode == SummonListMode.Windows ? "无匹配动作"
                 : "无匹配工作流";
             EmptyHint.Visibility = _items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             SetListVisible(true);
@@ -552,6 +571,7 @@ namespace PyTools.Views
                 string modeRest;
                 if (Favorites.TryMatchModeAlias(SearchBox.Text, out modeRest)) { EnterFavoritesMode(modeRest); return; }
                 if (WorkflowCatalog.TryMatchModeAlias(SearchBox.Text, out modeRest)) { EnterWorkflowsMode(modeRest); return; }
+                if (WindowArrange.TryMatchModeAlias(SearchBox.Text, out modeRest)) { EnterWindowsMode(modeRest); return; }
             }
             if (!_suppressAliasTrigger && !_searchMode && !_toolListMode && !_actionMode
                 && Config != null && Config.WebSearchEnabled)
@@ -801,15 +821,18 @@ namespace PyTools.Views
                 list.Add(WorkflowCatalog.BuildBrowseRow(workflows));
                 list.Add(WorkflowCatalog.BuildManageRow());
             }
+            // 窗口排布（2026-12-01 P0）：同样只在整串就是别名（win / 窗口）时出一行入口
+            if (WindowArrange.IsEntryQuery(query)) list.Add(WindowArrange.BuildEntryRow());
 
             // 打分池：只剩应用（收藏与工作流都已退场主搜索）
             if (index != null)
                 foreach (var hit in MatchScore.Sort(index.Filter(query))) list.Add(hit.Entry);
 
             // 网页搜索引擎兜底：路径输入下整段不出（2026-11-30 用户反馈「输绝对路径不该冒谷歌搜索之类的选项」）；
-            // 入口查询（fav / wf …）同理——那时用户要的是进专属状态。
+            // 入口查询（fav / wf / win …）同理——那时用户要的是进专属状态。
             if (engines != null && pathRows.Count == 0
-                && !Favorites.IsEntryQuery(query) && !WorkflowCatalog.IsEntryQuery(query))
+                && !Favorites.IsEntryQuery(query) && !WorkflowCatalog.IsEntryQuery(query)
+                && !WindowArrange.IsEntryQuery(query))
                 foreach (var entry in WebSearch.BuildFallbackEntries(engines, defaultEngine, query)) list.Add(entry);
             return list;
         }
@@ -947,6 +970,11 @@ namespace PyTools.Views
             {
                 ModeBadge.Visibility = Visibility.Visible;
                 ModeBadgeText.Text = "工作流";
+            }
+            else if (_listMode == SummonListMode.Windows)
+            {
+                ModeBadge.Visibility = Visibility.Visible;
+                ModeBadgeText.Text = "窗口";
             }
             else ModeBadge.Visibility = Visibility.Collapsed;
             HintOpenText.Text = "打开";

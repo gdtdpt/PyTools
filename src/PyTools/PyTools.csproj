@@ -190,6 +190,7 @@
     <Compile Include="Core\MatchScore.cs" />
     <Compile Include="Core\ModeAlias.cs" />
     <Compile Include="Core\ListNav.cs" />
+    <Compile Include="Core\WindowArrange.cs" />
     <Compile Include="Native\NativeMethods.cs" />
     <Compile Include="Native\HotkeyParser.cs" />
     <Compile Include="Native\Foreground.cs" />

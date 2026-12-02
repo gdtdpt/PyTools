@@ -457,9 +457,10 @@ namespace PyTools
                             _view.EnterFavoriteGroup(group, _debugQuery);
                         }
                     }
-                    // 清单态自验（--fav-list / --wf-list）：同样必须在 ShowSummon 之后，--query= 作过滤词
+                    // 清单态自验（--fav-list / --wf-list / --win-list）：同样必须在 ShowSummon 之后，--query= 作过滤词
                     var debugFavList = args.Contains("--fav-list");
                     var debugWfList = args.Contains("--wf-list");
+                    var debugWinList = args.Contains("--win-list");
                     if (debugFavList)
                     {
                         Logger.Info("fav-list probe");
@@ -470,7 +471,12 @@ namespace PyTools
                         Logger.Info("wf-list probe");
                         _view.EnterWorkflowsMode(_debugQuery ?? "");
                     }
-                    if (_debugQuery != null && debugFavGroup == null && !debugFavList && !debugWfList)
+                    else if (debugWinList)
+                    {
+                        Logger.Info("win-list probe");
+                        _view.EnterWindowsMode(_debugQuery ?? "");
+                    }
+                    if (_debugQuery != null && debugFavGroup == null && !debugFavList && !debugWfList && !debugWinList)
                     {
                         // --query 配套当前视图：截图自验用
                     if (args.Contains("--clipboard")) _clipView.SearchBox.Text = _debugQuery;
@@ -851,9 +857,11 @@ namespace PyTools
             {
                 // 呼出前记录前台（进程内同步调用，零开销）——焦点恢复的依据
                 // 已在显示中切视图时**不能**重抓：此刻前台就是自己，重抓会导致收起时无处可恢复
-                _capturedTarget = Foreground.Capture();
+                _capturedTarget = WindowArrange.ResolveTarget(Foreground.Capture()); // 前台是自己时回退最近的非 PyTools 窗口（2026-12-01）
                 _capturedForeground = true;
                 Logger.Debug("captured foreground=0x" + _capturedTarget.ToString("X"));
+                // 窗口排布 P0：呼出前焦点窗口 = 排布目标，推给清单态消费
+                if (ReferenceEquals(content, _view)) _view.WindowsTarget = _capturedTarget;
                 _hiding = false;
             }
 
@@ -1599,6 +1607,29 @@ namespace PyTools
             });
         }
 
+        /// <summary>
+        /// 窗口排布动作执行（2026-12-01 P0）。目标 = 呼出前焦点窗口（EnterWindowsMode 时已持有）。
+        /// Precheck 在壳还开着时拦（提权 / 全屏 / 无快照 / 已关闭——失败能 toast 留在原地）；
+        /// 落位走 afterHide：壳真正隐藏、焦点恢复给目标窗口之后再 SetWindowPos（几何不影响焦点）。
+        /// </summary>
+        private void RunWindowArrangeAction(string actionId)
+        {
+            var hwnd = _view.WindowsTarget;
+            var reject = WindowArrange.Precheck(actionId, hwnd);
+            if (reject != null)
+            {
+                Logger.Info("win arrange reject " + actionId + ": " + reject);
+                _view.ShowToast(reject);
+                return;
+            }
+            Logger.Info("win arrange " + actionId + " target=0x" + hwnd.ToString("X"));
+            HideSummon(true, delegate
+            {
+                var error = WindowArrange.Execute(actionId, hwnd);
+                if (error != null) Logger.Error("win arrange failed: " + actionId + " " + error);
+            });
+        }
+
         private void RunPathRow(AppEntry entry)
         {
             var target = PathQuery.TargetOf(entry);
@@ -1688,6 +1719,18 @@ namespace PyTools
                     // 主搜索入口行：切到工作流清单态（首行是管理项，其余是可运行的流程）
                     Logger.Info("workflow mode enter");
                     _view.EnterWorkflowsMode("");
+                    return;
+                }
+                if (string.Equals(entry.CommandId, WindowArrange.BrowseId, StringComparison.OrdinalIgnoreCase))
+                {
+                    // 主搜索入口行：切到窗口排布清单态（2026-12-01 P0）
+                    Logger.Info("window arrange mode enter target=0x" + _view.WindowsTarget.ToString("X"));
+                    _view.EnterWindowsMode("");
+                    return;
+                }
+                if (WindowArrange.IsArrangeAction(entry.CommandId))
+                {
+                    RunWindowArrangeAction(entry.CommandId); // 排布动作（2026-12-01 P0）
                     return;
                 }
                 if (string.Equals(entry.CommandId, "workflow-run", StringComparison.OrdinalIgnoreCase))

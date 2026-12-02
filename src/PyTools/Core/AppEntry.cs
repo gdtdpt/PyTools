@@ -29,6 +29,9 @@ namespace PyTools.Core
         /// <summary>矢量图标资源键（Themes/Icons.xaml 的 Icon.<Id>；空 = 走列表行首字头像回退）。</summary>
         public string IconKey = "";
 
+        /// <summary>灰置行（2026-12-01 窗口排布：恢复动作无快照时）：行仍在、可选中，回车不执行。</summary>
+        public bool Disabled;
+
         /// <summary>搜索词：小写关键词（name/targetName/targetFolder）。</summary>
         public List<string> Keywords = new List<string>();
 

@@ -2582,6 +2582,90 @@ namespace PyTools.Core
                 return null;
             }));
 
+            results.Add(Test("窗口排布：别名解析与入口行", () =>
+            {
+                string rest;
+                if (!WindowArrange.TryMatchModeAlias("win ", out rest) || rest != "") return "「win␣」应进排布态";
+                if (!WindowArrange.TryMatchModeAlias("win 左", out rest) || rest != "左") return "「win 左」过滤词应为「左」";
+                if (!WindowArrange.TryMatchModeAlias("窗口 ", out rest)) return "「窗口␣」应进排布态";
+                if (WindowArrange.TryMatchModeAlias("win", out rest)) return "「win」不带空格不该进排布态";
+                if (!WindowArrange.IsEntryQuery("win") || !WindowArrange.IsEntryQuery("窗口")) return "整串别名应是入口查询";
+                if (!WindowArrange.IsArrangeAction(WindowArrange.IdRestore)) return "恢复应是排布动作";
+                if (WindowArrange.IsArrangeAction(WindowArrange.BrowseId))
+                    return "入口行不该被判成排布动作";
+                var row = WindowArrange.BuildEntryRow();
+                if (!row.IsCommand || row.CommandId != WindowArrange.BrowseId) return "入口行 CommandId 不符";
+                return null;
+            }));
+
+            results.Add(Test("窗口排布：清单行表（五动作全可执行；过滤；无快照恢复灰置；placeholder 信息行）", () =>
+            {
+                var hwnd = new IntPtr(0x51F00); // 伪句柄：行构建只按快照表查，不触 native
+                var noSnap = WindowArrange.BuildRows(hwnd, "");
+                if (noSnap.Count != 5) return "空过滤应为 5 动作行（信息行已取消），实际 " + noSnap.Count;
+                if (noSnap[0].CommandId != WindowArrange.IdLeft || noSnap[1].CommandId != WindowArrange.IdRight
+                    || noSnap[2].CommandId != WindowArrange.IdMax || noSnap[3].CommandId != WindowArrange.IdCenter)
+                    return "动作行顺序应为 左/右/最大化/居中/恢复";
+                if (noSnap[4].CommandId != WindowArrange.IdRestore || !noSnap[4].Disabled)
+                    return "无快照时恢复行应灰置";
+                if (noSnap[3].Disabled) return "伪句柄（读不到几何）下居中行不该灰置";
+                if (WindowArrange.TargetAppName(new IntPtr(0)) != "") return "无效句柄的应用名应为空串";
+                if (!WindowArrange.InfoLine(hwnd).StartsWith("排布当前窗口：", StringComparison.Ordinal))
+                    return "placeholder 信息行口径不符";
+                // 目标解析：有效的外部窗口原样返回；自己进程的窗口（或无效句柄）回退 Z 序最近的非本进程窗口
+                var resolved = WindowArrange.ResolveTarget(new IntPtr(0));
+                if (resolved != IntPtr.Zero)
+                {
+                    NativeMethods.GetWindowThreadProcessId(resolved, out var resolvedPid);
+                    if (resolvedPid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id)
+                        return "ResolveTarget 回退候选不该指向自己进程的窗口";
+                }
+
+                var filtered = WindowArrange.BuildRows(hwnd, "左");
+                if (filtered.Count != 1 || filtered[0].CommandId != WindowArrange.IdLeft)
+                    return "「左」应只剩左半屏一行";
+                // 英文别名过滤（2026-12-01 验收反馈：系统贴靠肌肉记忆词；每动作只留一个最简别名）
+                foreach (var pair in new[] {
+                    new[] { "left", WindowArrange.IdLeft }, new[] { "right", WindowArrange.IdRight },
+                    new[] { "max", WindowArrange.IdMax },
+                    new[] { "center", WindowArrange.IdCenter }, new[] { "restore", WindowArrange.IdRestore } })
+                {
+                    var hit = WindowArrange.BuildRows(hwnd, pair[0]);
+                    if (hit.Count != 1 || hit[0].CommandId != pair[1])
+                        return "英文别名「" + pair[0] + "」应只命中对应动作，实际 " + hit.Count + " 行";
+                }
+                // 已裁撤的多余别名不再命中（每动作只保留最左一个）
+                foreach (var gone in new[] { "lhalf", "rhalf", "maximize", "fullscreen", "full", "maxscreen", "middle", "revert", "undo" })
+                {
+                    if (WindowArrange.BuildRows(hwnd, gone).Count != 0)
+                        return "已裁撤的别名「" + gone + "」不应再命中任何动作";
+                }
+
+                WindowArrange.StoreSnapshot(hwnd, new NativeMethods.NativeRect { Left = 0, Top = 0, Right = 800, Bottom = 600 });
+                try
+                {
+                    var withSnap = WindowArrange.BuildRows(hwnd, "");
+                    if (withSnap.Count != 5) return "有快照后行数不该变";
+                    if (withSnap[4].Disabled) return "有快照后恢复行不该灰置";
+                    if (!WindowArrange.TrySwapSnapshot(hwnd, new NativeMethods.NativeRect { Left = 0, Top = 0, Right = 1920, Bottom = 1080 }, out var prev))
+                        return "TrySwapSnapshot 应取到快照";
+                    if (prev.Right != 800 || prev.Bottom != 600) return "快照内容不符";
+                    // 互换两态：第二次 swap 取回的应是上一次存入的「当前」
+                    if (!WindowArrange.TrySwapSnapshot(hwnd, prev, out var prev2) || prev2.Right != 1920)
+                        return "恢复互换两态语义不符";
+                    return null;
+                }
+                finally { WindowArrange.ClearSnapshot(hwnd); }
+            }));
+
+            results.Add(Test("窗口排布：五个图标资源键齐备", () =>
+            {
+                var icons = new ResourceDictionary { Source = new Uri("pack://application:,,,/Themes/Icons.xaml") };
+                foreach (var key in new[] { "Icon.WinLeft", "Icon.WinRight", "Icon.WinMax", "Icon.WinCenter", "Icon.WinRestore" })
+                    if (!(icons[key] is Geometry)) return "缺图标几何: " + key;
+                return null;
+            }));
+
             results.Add(Test("收藏：清理失效路径只删死链", () =>
             {
                 var dir = TempClipDir();
