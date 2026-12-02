@@ -1638,3 +1638,11 @@ GitHub Release 一次建成：https://github.com/gdtdpt/PyTools/releases/tag/v2.
 - `lhalf`/`rhalf`/`maximize`/`fullscreen`/`full`/`maxscreen`/`middle`/`revert`/`undo` 全部裁撤；
   最大化副标题「…· max / fullscreen」同步改为「…· max」。中文过滤不受影响。
 - 自测改：5 组保留别名命中断言 + 9 个已裁撤别名不再命中断言。
+
+### 发布（2026-12-02）
+
+- dev6 验收通过 → 进位 `2.5.0`（去后缀），selftest 152 全过。
+- 提交 `0f45169`（窗口排布 P0 全部改动，10 文件 +744 行）+ `eed4dad`（release-notes 摘要）。
+- 远端 `v2.5.0` tag 复查未占用 → 推 main + tag 成功（首次推送即通）。
+- GitHub Release `v2.5.0` 建成并核实：非 draft、附件 `PyTools-2.5.0-win64.zip`（313551 B）uploaded、正文与 `dist/release-notes-2.5.0.md` 逐行一致（行尾归一化后 match=True）。
+- **状态：已发布** https://github.com/gdtdpt/PyTools/releases/tag/v2.5.0
