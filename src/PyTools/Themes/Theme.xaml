@@ -59,8 +59,30 @@
     <!-- 动效（毫秒；简洁模式覆盖为 0 = 直切） -->
     <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.SummonMs">130</system:Double>
     <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.HideMs">100</system:Double>
-    <!-- 工具固定尺寸模式的窗口尺寸过渡（cron 首用）；参数与 v1 animateBounds 一致 -->
-    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.ToolResizeMs">180</system:Double>
+    <!-- 工具固定尺寸模式的窗口尺寸过渡（cron 首用）。
+         进入用 220ms 对称曲线做「四面展开」；退出回缩刻意更短（140ms）——收窗口动作要利落 -->
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.ToolResizeMs">220</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.CollapseMs">140</system:Double>
+
+    <!-- 动效词表（2026-12-02 界面动效优化，见 docs/active-task.md）：
+         简洁模式（Theme.Lite.xaml）全部覆盖为 0 = 直切。
+         位移/缩放类（MoveMs / PopMs）在系统关闭「显示动画」时由 Core/MotionFx 归零，
+         纯淡入类（Fade/Hover/Select/Summon/Hide）保留——规范 §5「去掉移动与缩放，只留淡变」。 -->
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.HoverMs">90</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.SelectMs">130</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.FadeMs">120</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.MoveMs">150</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.PopMs">110</system:Double>
+    <!-- 清单切换 / 窗口高度变档：120ms 看不出淡入，看着像列表闪一下（2026-12-02 验收反馈）→ 200ms -->
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.ListMs">200</system:Double>
+    <!-- 同层条目数变化（打字过滤让结果变多/变少）：窗口与列表一起变高变矮。
+         实测 110ms 在 200% DPI 下只有 3 帧（列表容器回收本身就吃掉 ~50ms），看着仍是「突然变」，
+         所以给到 160ms；再长就会追不上连续键入 -->
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.FilterMs">160</system:Double>
+    <!-- 统一缓动：近似 cubic-bezier(.32,.72,0,1) 的快起慢收（Freezable 由 WPF 自动冻结共享） -->
+    <CubicEase x:Key="Motion.Ease" EasingMode="EaseOut"/>
+    <!-- 对称缓动：窗口几何补间专用（快起慢收会让「顶边上移」抢在高度增长前面，看着像先上移再往下扩） -->
+    <CubicEase x:Key="Motion.EaseSym" EasingMode="EaseInOut"/>
 
     <!-- 布局 -->
     <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Layout.SearchBoxHeight">42</system:Double>

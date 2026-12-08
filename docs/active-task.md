@@ -1638,3 +1638,1804 @@ GitHub Release 一次建成：https://github.com/gdtdpt/PyTools/releases/tag/v2.
 - `lhalf`/`rhalf`/`maximize`/`fullscreen`/`full`/`maxscreen`/`middle`/`revert`/`undo` 全部裁撤；
   最大化副标题「…· max / fullscreen」同步改为「…· max」。中文过滤不受影响。
 - 自测改：5 组保留别名命中断言 + 9 个已裁撤别名不再命中断言。
+
+### 发布（2026-12-02）
+
+- dev6 验收通过 → 进位 `2.5.0`（去后缀），selftest 152 全过。
+- 提交 `0f45169`（窗口排布 P0 全部改动，10 文件 +744 行）+ `eed4dad`（release-notes 摘要）。
+- 远端 `v2.5.0` tag 复查未占用 → 推 main + tag 成功（首次推送即通）。
+- GitHub Release `v2.5.0` 建成并核实：非 draft、附件 `PyTools-2.5.0-win64.zip`（313551 B）uploaded、正文与 `dist/release-notes-2.5.0.md` 逐行一致（行尾归一化后 match=True）。
+- **状态：已发布** https://github.com/gdtdpt/PyTools/releases/tag/v2.5.0
+
+---
+
+# 界面动效优化（2026-12-02）
+
+状态：**第四轮返工已完成并出测试包 `dist/PyTools-2.6.0-dev4-win64.zip`（版本 2.6.0-dev4，工作区未提交、未打 tag，selftest 153 全过），待真机验收**
+更新时间：2026-12-02
+目标版本：**2.6.0**（用户可见改进 → MINOR 进位；正式号等真机验收通过）
+
+## 需求
+
+用户提供外部分析素材 `Interface Continuity Animation Spec.md`（仓库根，未入库的提示词文档，结论已摘录到本节），
+希望按其中的「连续过渡」方法论评估 PyTools 的动效现状并做优化。核心口径：**只改状态之间的过渡，不改功能、内容与最终位置；
+元素被操作后形变并移动到下一状态，不得先消失再出现**。
+
+## 目标
+
+- 建立一套动效令牌词表 + 统一的缓动曲线资源，作为后续所有过渡的唯一入口。
+- 分批落地 8 处过渡（见「方案说明」），每处都可单独验收、单独回退。
+- 补上 Reduce Motion（系统关闭动画）与简洁模式（动效令牌 0 = 直切）两条兜底路径。
+
+## 非目标（明确不做）
+
+- **不对整个应用窗口做缩放/位移**（规范 §4 桌面明确禁止）——呼出仍是纯淡入，不加 scale。
+- **不做逐键的窗口高度补间**：列表行数每次变化都补间会与瞬间重排的内容错位，底边露出空白或被裁，
+  观感比直切更差。只做「0 行 ↔ 有行」一档（详见条目 1）。
+- **不做行级 carry-over**（组名从行内长到标题位）：需跨两次 `ItemsSource` 重建手动 FLIP + 覆盖层，
+  还要叠着正在动画的 `SizeToContent` 窗口，是全清单最贵最易碎项；降级为方向性转场。
+- **不做设置窗导航的滑动 pill**：低频窗口，实测收益不抵成本；改为选中块淡入（可选，见条目 6 备注）。
+- **不做键入过程中的逐行错峰淡入**（每键重排会一直抖），行内错峰只用于动作面板这类一次性展开。
+- 不引任何三方库（`System.Windows.Media.Animation` 够用）；不改布局尺寸、键位、信息层级。
+
+## 现状（调研结论）
+
+- **令牌**：`Themes/Theme.xaml` 只有 3 个 `Motion.*Ms`（`SummonMs` 130 / `HideMs` 100 / `ToolResizeMs` 180），
+  `Themes/Theme.Lite.xaml` 把前两个覆盖为 0。令牌机制已就位，缺的是词表，不是机制。
+- **已有动效**只有两处：呼出/收起是整窗 `Opacity` 补间（`QuadraticEase`）；
+  工具固定尺寸窗对 Left/Top/W/H 做 180ms 补间（`CubicEase.EaseOut`）。
+- **其余全部直切**：行悬停/选中底色、动作面板 Popup（`PopupAnimation="None"`）、结果列表增删引起的
+  `SizeToContent` 高度跳变、清单态切换（`fav `/`wf `/`win `/工具列表）、剪贴板/工作流/收藏夹视图互换、
+  设置窗 7 个分类页、Toast、提示条。
+- **一处真瑕疵**：`App.ShowShell` 在窗口补间**起点**就换了 `Content`（`_window.Content = content`），
+  180ms 放大过程中新内容已按最终尺寸布局完并被窗口边缘裁着 —— 表现为「内容先跳出来、框再追上」。
+- **完全缺失 Reduce Motion 判断**（无 `SystemParameters.ClientAreaAnimation` 读取）。
+
+## 方案说明
+
+### 令牌词表与曲线（一次定全，后续条目只复用）
+
+`Themes/Theme.xaml` 新增（`Theme.Lite.xaml` 全部覆盖为 0）：
+
+| 令牌 | 默认 | 用途 |
+|---|---|---|
+| `Motion.HoverMs` | 90 | 行悬停底色淡入 |
+| `Motion.SelectMs` | 130 | 选中态（跟随键盘，比 hover 稍慢） |
+| `Motion.FadeMs` | 120 | 内容 / 条带 / Toast 淡入 |
+| `Motion.MoveMs` | 150 | 位移与窗口高度（0↔N 一档） |
+| `Motion.PopMs` | 140 | 动作面板等浮层展开 |
+
+曲线统一资源：`<CubicEase x:Key="Motion.Ease" EasingMode="EaseOut"/>`（近似规范给的
+`cubic-bezier(.32,.72,0,1)` 快起慢收；Freezable 由 WPF 自动冻结共享，安全）。
+既有 `SummonMs` / `HideMs` / `ToolResizeMs` 保留不动。
+
+取用纪律：全部走 `App.GetTokenDouble` 同款读取，**取到 0 一律直切**（不建动画），这是简洁模式与
+Reduce Motion 共用的兜底路径。
+
+### Reduce Motion（条目 10）
+
+读 `SystemParameters.ClientAreaAnimation`：为 false 时把**位移/缩放类**令牌（`MoveMs` / `PopMs`）和
+行内错峰视为 0，**纯淡入类**（`FadeMs` / `HoverMs` / `SelectMs` / `SummonMs` / `HideMs`）保留——
+符合规范 §5「去掉移动与缩放，只保留约 150ms 的淡变」。每次 `ShowShell` 前重读一次即可，不订阅系统事件。
+
+### 逐条目实现口径
+
+**条目 2 — 动作面板展开（`Views/ActionPanel`）**
+`Show` 后对 `Card`：`RenderTransformOrigin=(1,1)`，`ScaleTransform` 0.96→1 + `Opacity` 0→1，`Motion.PopMs`；
+行文字自 45% 起按 25ms 错峰淡入（上限 5 行，`Dispatcher` 到 Loaded 后取容器，取不到就退化为整块淡入）。
+行内过滤（`Rebuild`）**不重播**展开动画，只保留容器尺寸变化。
+
+**条目 3 — 悬停 / 选中态（`Themes/Controls.xaml` + 三处局部模板）**
+模板里叠一层 `IsHitTestVisible="False"` 的 `Border` 覆盖层，`Background` 分别取 `Bg.ItemHover` / `Bg.ItemSelected`，
+`Opacity` 由 `Trigger.EnterActions/ExitActions` 补间（hover 用 `Motion.HoverMs`，选中用 `Motion.SelectMs`）。
+抽成可复用 Style（`DataTrigger` 绑 `RelativeSource AncestorType=ListBoxItem` 的 `IsMouseOver/IsSelected`），
+三处各加一行 `<Border Style="…"/>`：`SummonView` 结果列表、`ActionPanel` 动作行、`FavoriteWindow` 条目列表。
+**绝不对共享画刷做 `ColorAnimation`**（主题资源是全局共享，动画会污染所有使用者）。
+
+**条目 8 — Toast（`Views/SummonView.ShowToast`）**
+显示：`Opacity` 0→1 + `TranslateY` 6→0（`Motion.FadeMs`）；消失：反向到 0 后在 `Completed` 里 `Collapsed`。
+重复 toast 打断时先清动画再重播，避免两个动画抢属性。
+
+**条目 4 — 清单态跨界（`Views/SummonView` 各 `Refresh*`）**
+新增 `_lastListMode` 记录；**仅当模式跨界**（`None ↔ Favorites ↔ Workflow ↔ Windows ↔ 工具列表`）时，
+对 `ListArea` 做 `Opacity` 0→1 + `TranslateY` 4→0（`Motion.FadeMs`）；**模式内过滤一律直切**。
+动画加在 `ListArea` 容器上而不是行上（`ItemsSource` 重建会让行容器全部换新，逐行动画无意义）。
+`SetListVisible(false)`（引擎前缀态）路径不动画。
+
+**条目 9 — 提示条（`SummonView.UpdateHintBar`）**
+整条 `HintBar` 从隐到显时淡入（`Motion.FadeMs`）；内部 `ActionsHint`（随选中条目有无动作切换）**保持直切**，
+否则每次移动选中都会闪。
+
+**条目 5 — 工具窗尺寸过渡（`App.AnimateWindowBounds`）**
+曲线改用 `Motion.Ease` 资源（时长仍是 `Motion.ToolResizeMs`）；新内容在补间过半时起 120ms 淡入
+（`BeginAnimation` 的 `BeginTime` 直接设 `ms * 0.5`）。
+⚠ 旧内容淡出走不通：`Content` 在补间起点就已替换，旧内容不在可视树里，为它延迟切换内容会打乱
+尺寸/焦点时序——只做「新内容后段淡入」这一半。
+
+**实现偏差（2026-12-02）**：曲线与新内容后段淡入照做，但**几何补间本身换掉了实现**——逐帧探针实测
+发现旧写法（对 `Window.Left/Top/Width/Height` 同时 `BeginAnimation`）**只让一轴生效**：宽度逐帧在走，
+高度一路停在上一次的布局值，直到动画收尾才一跳到位。改成逐帧写本地值同样不行（高度照样滞后、末端还抖）。
+最终改为整段走 Win32 `SetWindowPos`（物理像素一次写四值），详见「第二批及以后实现记录」。
+
+**条目 6 — 设置窗分类页（`Windows/SettingsWindow.ShowPage`）**
+被选中的页 `Opacity` 0→1（`Motion.FadeMs`），7 个页各自独立，互不干扰。
+⚠ 原计划的 `TranslateX 8→0` 落地时去掉：页面在固定宽度容器里，每帧改 `Width/RenderTransform` 的子属性
+会触发容器 `MeasureInvalidated`，把测量型动画整批取消（实测横移不播），只留淡入。
+导航 pill 滑动不做；若后续想加，用「选中块淡入」而非滑动（成本再减半）。
+
+**条目 1 — 列表 0 行 ↔ 有行（`App` 新增 `AnimateWindowHeight`）**
+触发条件严格限制在**列表从无到有 / 从有到无**这一档，行数增减不动。
+时序：记 `oldHeight` → `SizeToContent=Manual` + `Height=oldHeight` → 切列表可见性 → `UpdateLayout` 读内容自然高度
+→ 对 `Height` 做 `Motion.MoveMs` 补间（不传 `From`，从当前值接管，连续呼出可打断）→ `Completed` 里
+`SizeToContent=Height` + `Height=NaN`。顶边锚定天然成立（改 Height 不动 Top）。
+风险点（本项唯一的中风险处）：`SizeToContent` 与 `EnterToolSizeMode` / `SnapRestoreBounds` / 每屏 DPI 落位
+三处状态机的交叠，动画中途 Esc 收起必须走既有的 `SnapRestoreBounds` 兜底，不允许停在中间高度。
+
+**条目 7 — 收藏夹组进出（`SummonView.RefreshFavoriteGroup` / 退组）**
+复用条目 4 的容器转场，方向不同：进组 `TranslateX +8→0`，退组 `-8→0`，均 `Motion.FadeMs`。
+
+### 实施批次
+
+1. **第一批**：令牌词表 + 曲线资源（前置）、条目 2、3、8、10
+2. **第二批**：条目 4、9（同属「模式跨界 + 底条」，共用容器转场函数）
+3. **第三批**：条目 5
+4. **第四批**：条目 6 页面淡入、条目 1 的 0↔N 一档、条目 7 降级版（三条各自独立，按验收后的手感决定取舍）
+
+## 实现步骤
+
+1. [x] `Themes/Theme.xaml` + `Theme.Lite.xaml`：5 个新令牌 + `Motion.Ease` 曲线资源
+2. [x] `Core/MotionFx.cs`（新增）：令牌读取 / 淡入 / 平移 / 列表行悬停选中附加行为 / Reduce Motion 判定（`ClientAreaAnimation` + `--reduce-motion` 强制开关）
+3. [x] 条目 2 动作面板展开 + 行错峰
+4. [x] 条目 3 悬停/选中覆盖层（三处 `ListBoxItem` 模板各加两层覆盖 Border + `MotionFx.RowFade` 附加属性）
+5. [x] 条目 8 Toast 淡入淡出
+6. [x] 条目 4 清单态跨界转场（`_lastListMode` 判定）
+7. [x] 条目 9 提示条淡入
+8. [x] 条目 5 工具窗曲线 + 新内容后段淡入（**顺带修掉几何补间只吃一轴的缺陷**，见实现记录）
+9. [x] 条目 6 设置页淡入
+10. [x] 条目 1 `AnimateWindowHeight`（0↔N 一档）与 Esc 打断兜底
+11. [x] 条目 7 收藏夹方向性转场
+12. [x] `Core/SelfTest.cs`：+1 项「动效令牌两形态齐全且 Lite 全为 0」（与 IconKey 覆盖校验同风格）
+13. [x] 探针截图自验（动作面板展开态、悬停态、清单态、Toast、工具窗、设置窗）+ 真机验收单
+
+## 验证
+
+1. 命令验证：`tools/build.ps1` 构建干净；`PyTools.exe --selftest` 全过（含新增令牌用例）。
+2. 探针验证：`--probe --debug` 下逐项截图（面板展开、行悬停、清单态、Toast），逐项与「首末帧 = 真实静止态」对拍。
+3. 真机验收（用户执行，逐条有通过标准）：
+   - 呼出后输入：列表**底边**从无到有长出来（不是整窗瞬跳）；清空回空态反向；中间增删行**不抖**；
+   - `Ctrl+Enter`：面板自右下角展开、行文字依次浮现；面板内输入过滤时**不重播**展开；
+   - 鼠标划过任意行 / 上下键移选中：底色 90–130ms 淡入，无「闪块」；
+   - `fav␣` → 进组：内容从右淡入；退组：向右退出（方向感正确）；模式内打字过滤不闪；
+   - cron / 格式化等工具窗呼出：放大过程中新内容过半才淡入，不再被裁着闪；
+   - 设置窗切分类：页面淡入，无整块跳变；
+   - 简洁模式：以上**全部直切**，无残留动画；
+   - Windows 关闭「显示动画」后：只剩纯淡入，无位移与缩放；
+   - 连续快速操作（键入中途 Enter、动画中途 Esc）：无卡顿、窗口不停在中间高度、焦点不丢。
+
+## 进度记录
+
+| 时间 | 状态 | 说明 |
+|---|---|---|
+| 2026-12-02 | 待方案确认 | 规范通读 + 现状盘点 → 10 项候选 → 用户确认范围：做 2/3/8/10，4/9，5，6（仅页面淡入）/1（仅 0↔N）/7（降级）；明确不做整窗缩放、逐键高度补间、行级 carry-over、导航 pill |
+| 2026-12-02 | 第一批完成（待真机验收） | 令牌词表 + `Core/MotionFx.cs` + 条目 2/3/8/10 落地；selftest 153 全过；探针像素级验证通过 |
+| 2026-12-02 | 第二~四批完成（待真机验收） | 条目 4/9/7/5/6/1 落地；顺带修掉「几何补间只吃一轴」的旧缺陷（改 Win32 `SetWindowPos` 驱动）+ 简洁模式补 `Motion.ToolResizeMs`；selftest 153 全过；探针逐项验证通过 |
+| 2026-12-02 | 第三轮返工完成（工作区未提交，待验收） | 按用户 9 条反馈修：提示条改底对齐浮层 + 列表让位、高度补间改为「先冻结后量再补」并打通（含收起方向延迟清内容、列表钉高防滚动条闪）、悬停双层叠加根因（Setter 声明序）、转场去掉透明度重置、动作面板改贴提示条盖住「操作」、`NormalizeSummonGeometry` 自愈几何残留、`settings` 别名收窄；selftest 153 全过 |
+
+### 第一批实现记录（2026-12-02，待真机验收）
+
+- `Themes/Theme.xaml`：新增 `Motion.HoverMs 90 / SelectMs 130 / FadeMs 120 / MoveMs 150 / PopMs 140` + `CubicEase x:Key="Motion.Ease"`（EaseOut，近似 `cubic-bezier(.32,.72,0,1)`）；
+  `Theme.Lite.xaml` 五个令牌同批覆盖为 0（简洁模式 = 直切）。
+- `Core/MotionFx.cs`（新增，`internal`）：`Ms()` 读令牌（缺令牌 = 0 = 直切）、`MoveMs()` 在 Reduce Motion 下归零（位移/缩放类）、
+  `Ease` 取共享曲线、`Fade()/FadeThen()/SlideY()`（只动 Opacity 与 RenderTransform，绝不改布局属性）、
+  `RowFade` 附加属性（列表行悬停/选中淡入：`MouseEnter/Leave` + `ListBoxItem.Selected/Unselected` + `Loaded` 兜底同步；
+  模板里按名找 `PART_HoverFx` / `PART_SelFx`，找不到就退回「直接改 Bd 底色」保持原反馈）。
+  **行淡入为什么不用 XAML 触发器**：Storyboard 的 `Duration` 绑不了 double 令牌，硬写时长会绕过「简洁模式 = 直切」。
+- 条目 2 `Views/ActionPanel`：`Card` 加 `RenderTransformOrigin=(1,1)` + `ScaleTransform`，展开 0.96→1 + 淡入（`Motion.PopMs`，走 `MoveMs`）；
+  行文字自 45% 起 25ms 错峰（`Motion.FadeMs`），`Rebuild()` 过滤不重播；`Hide()` 先复位再清 `ItemsSource`。
+- 条目 3 三处 `ListBoxItem` 模板（`SummonView` 结果列表 / `ActionPanel` 动作行 / `FavoriteWindow` 条目）：删掉瞬时底色触发器，
+  改为两层覆盖 `Border`（`Bg.ItemHover` / `Bg.ItemSelected`，选中层在上）+ `core:MotionFx.RowFade="True"`。
+- 条目 8 `SummonView.ShowToast/HideToast`：淡入时 `Opacity 0→1` + `TranslateY 6→0`，淡出完成后才 `Collapsed`；
+  已显示在屏上只换文案不重播；`_toastSeq` 防「淡出期间来新 toast 被旧回调藏掉」。
+- 条目 10：`MotionFx.ReduceMotion` 读 `SystemParameters.ClientAreaAnimation`；`--reduce-motion` 调试参数可强制，免改系统设置即可验收。
+- 自测 **153** 全过（+1：动效令牌两形态齐全 + 简洁模式全 0 + `Motion.Ease` 存在）。
+- 探针像素级验证（`.Probe` 锁）：
+  - 列表悬停：第 3 行在悬停前 = `#1C2128`（窗口底）→ 悬停后 = `#37414B`（**恰为 `Bg.ItemHover` 暗色值**）→ 移开后回落；
+  - 选中行采样 = `#2E4A78`（**恰为 `Bg.ItemSelected` 暗色值**）；
+  - 动作面板（独立 Popup HWND，`PrintWindow` 需单独截）：五行 + 过滤框全不透明、首行高亮，错峰播完后无残留 0 透明度；
+  - Toast：淡入完成后文字清晰、完整可见；
+  - 简洁模式与 `--reduce-motion` 下三张截图与常规态**外观一致**（只剩直切），无「整行看不见 / 面板半透明」类回归。
+- 探针参数（新增）：`--action-panel`（呼出动作面板，自动跳过无动作的内置命令行）、`--toast`、`--reduce-motion`。
+
+### 第二批及以后实现记录（2026-12-02，待真机验收）
+
+条目 4 / 9 / 7 —— 清单态转场与提示条（`Views/SummonView.xaml(.cs)`）
+
+- 条目 4：`SetListVisible()` 里检测 `_listVisible` 翻转（空态 ↔ 列表），翻转时 `PlayListContextTransition()`
+  对 `ListArea` 做淡入 + 微位移；`ListRendered` 事件把「列表刚渲染完」抛给 App 给条目 1 用。
+  模式内过滤、逐键重排一律直切（只在这一档动）。`ListArea` 补 `ClipToBounds="True"`，微位移不出框。
+- 条目 9：`SetHintBarShown(bool)` 整条淡入（`Motion.FadeMs`），收起直切；`ActionsHint`（随选中条目有无动作切换）保持直切。
+- 条目 7：`PlayListContextTransition()` 按上下文给方向——进组 `dx=+8`、退组 `dx=-8`、其余 `dy=4`。
+- `ResetForSummon()` 里作废 toast 序号并复位 Toast 透明度/位移，避免上一次呼出的中间态被继承。
+
+条目 5 —— 工具窗尺寸过渡（`App.xaml.cs` 的 `AnimateWindowBounds` 重写）
+
+- **发现**：旧实现（`Window.Left/Top/Width/Height` 四轴同时 `BeginAnimation`）**高度根本没动**。
+  逐帧探针日志：`ActualWidth` 逐帧跟着走（640→760），`ActualHeight` 全程停在 121，直到 180ms 结束
+  才因收尾设的 `MinHeight` 一跳到位；单独只动画 `Height` 时又完全正常。
+- **第一次尝试（无效）**：改成同一个 tick 里连写四轴本地值——高度照样滞后，末端还在 1051~1116 之间抖
+  （宽度每帧变化牵动重排，WPF 的 Window 尺寸应用只吃一轴）。
+- **最终实现**：补间整段走 Win32 `SetWindowPos`（物理像素，一次写 x/y/w/h），WPF 只在落定时把
+  `Left/Top/Width/Height` 对齐；驱动用 `CompositionTarget.Rendering`（每渲染帧一次）。
+  DIP→物理比值取「当前窗口物理尺寸 ÷ 托管 DIP 尺寸」，补间期间不换屏所以恒定，不去问 `GetDpiForMonitor`。
+  落定仍走原口径：工具模式 `MinHeight = to.Height` 钉高，退出模式 `SizeToContent=Height` + `Height=NaN`。
+- `EnterToolSizeMode` / `ExitToolSizeMode` / 新内容淡入的时长改读 `MotionFx.MoveMs("Motion.ToolResizeMs")`：
+  简洁模式或系统关闭动画时归零 = 直切（原来 `AnimateWindowBounds` 里 `if (ms <= 0) ms = 180` 会把简洁模式也拖进 180ms 补间）。
+- `Theme.Lite.xaml` 补上 `Motion.ToolResizeMs = 0`（该令牌早于动效词表存在，之前漏覆盖）；selftest 的
+  「既有令牌两形态齐全」用例把 `Motion.ToolResizeMs` 一并纳入，防再漏。
+- 新内容淡入：`FadeInContentAfterResize(ms)`，`BeginTime = ms*0.5` + `Motion.FadeMs`，`Completed` 里撤动画并落成 `Opacity=1`。
+
+条目 6 —— 设置页淡入（`Windows/SettingsWindow.ShowPage`）：`FadeInPage(tag)` 页 `Opacity 0→1`（`Motion.FadeMs`），
+横移已按上文去掉。
+
+条目 1 —— 列表 0↔N 的窗口高度补间（`App.OnListRendered` / `AnimateWindowHeight` / `SnapWindowHeight`）
+
+- `SummonView` 抛 `ListRendered(flipped)`；App 侧只在「空态 ↔ 有结果」翻转时补间，行数增减直切；
+  工具固定尺寸模式下不管几何（`_toolSizeMode` 直接 return）。
+- 补间期间 `SizeToContent` 切 `Manual`、`Completed` 回 `Height` + `Height=NaN`；`HideSummon` 起手先
+  `SnapWindowHeight()`，中途藏窗不会把半截高度写进位置记忆；补间途中内容又变则直接交回 `SizeToContent`。
+
+`Core/MotionFx.cs` 的 `Fade` / `FadeThen` 补一条：动画完成时 `BeginAnimation(null)` + 落成基值。
+否则 `HoldEnd` 会一直压着 `Opacity`，下一次「先设 0 再淡入」设不进去——设置页第二次切页就不会淡了。
+
+探针自验（`.Probe` 锁，本机 2880×1800 @200%，临时造了 `collections.json` / `workflows.json` 样例数据）：
+
+- 收藏清单 `--fav-list --query=素材`、工作流清单 `--wf-list --query=打包`、窗口排布 `--win-list`、
+  收藏组内 `--fav-group=素材`：文字峰值亮度 243–245（全不透明），无残留透明度；提示条正常显示；
+  窗口排布里「居中 / 恢复」因灰置显示为 132（Disabled 态，非透明度残留）。
+- 工具窗 `--tool-resize`（cron 760×560）：几何采样 **49–111 帧**连续变化（x/y/宽/高同步单调），
+  从 1280×242 → 1520×1120（物理像素）约 168ms；ESC 退出反向缩回 1280×242 且位置还原；
+  终态截图表单完整不透明。
+- 简洁模式（`v2.liteMode=true`）与 `--reduce-motion`：几何**直切**（5 帧内到位），终态几何正确、内容不透明。
+- 高度补间 `--query=a`：242 → 1259（物理）5–6 个中间值，`top` 恒为 600（顶边锚定）；
+  补间途中 ESC：位置记忆落 `629.5`（= 列表自然高度），不是中间值。
+- 设置窗 `--probe --debug --settings`：页面完整不透明（已修 `HoldEnd` 压制问题）。
+- `PyTools.exe --selftest`：**153 全过**。
+
+## 第一轮真机验收反馈与修复（2026-12-02，dev1 → dev2）
+
+用户逐条验收 dev1 的结果与处理：
+
+| # | 反馈 | 根因 | 处理（dev2） |
+|---|---|---|---|
+| 1 | `fav␣`/`wf␣` 列表整体淡入太快，看着像闪一下 | `Motion.FadeMs` 120ms 对整块列表太短 | 新增 `Motion.ListMs=200` 专供清单/高度转场 |
+| 2 | `fav␣` 回车进组看不出 8px 横移 | 8px @200% DPI 位移太克制 | 进组 `+16`、退组 `-16`、其余 `+8` 下移 |
+| 3 | 鼠标在行间移动时悬停底色闪烁，希望「淡色跟着走」 | 每行各自淡入淡出，跨行时是「灭一个亮一个」 | 新增 `Core/HoverSlider.cs`：列表上方一个滑移块跟着鼠标行滑（只动 Canvas.Top/Height）；行自身悬停淡入由 `MotionFx.SuppressHoverRow` 关掉；鼠标停在选中行时块隐藏（避免与选中色叠加） |
+| 4 | 动作面板展开「又有点慢」；面板悬停同样闪烁 | 140ms + 行错峰（8 行 ×25ms，末行 340ms 才落定） | `Motion.PopMs` 140→110，**取消行错峰**；面板列表同样挂 HoverSlider |
+| 5 | cron 工具窗「先上移再向下扩」，希望原位四面扩展 | 几何本身是中心锚定（实测中心恒为 (1368,721)），问题在 **EaseOut 快起慢收**：顶边上移在前 1/4 时间就走完大半 | 新增 `Motion.EaseSym`（CubicEase EaseInOut）专供窗口展开；`Motion.ToolResizeMs` 180→220；退出单独用 `Motion.CollapseMs=140`（回缩要利落） |
+| 6 | 打 `settings` 打不开设置（v1 有） | v2 内置命令表里没有设置入口，只剩托盘右键 | `BuiltinCommands` 新增 `settings`（别名 settings/setting/prefs/options，标题「设置」，图标 `Icon.Settings` 三条滑杆）；`OnLaunchRequested` 走 `HideSummon(false, () => OpenSettings())` |
+| 7 | 剪贴板 / 清单态高度变化没有动效，只有淡入在闪 | 高度补间只在「列表 0↔N 翻转」时触发，且 `from` 取值时内容已撑开 | 新增 `SummonView.ListWillRender`（布局前发事件）→ App `FreezeHeightForTween()` 先冻高度；`ListRendered` 后 `TweenHeightToContent()` 延后一拍（Loaded 优先级）测自然高再一次补间——否则会测到「数据没填完」的中间高度，补间被拆成两段。`ShowShell` 显示中切视图（搜索 ↔ 剪贴板等）同样走这一对 |
+| 8 | 简洁模式无动效正常 | — | 新令牌 `Motion.ListMs` / `Motion.CollapseMs` 同批在 `Theme.Lite.xaml` 登记为 0 |
+| 9 | 未验收不提交 | — | 本轮改动全部留在工作区，未提交 |
+
+dev2 探针自验（`.Probe` 锁，本机 2880×1800 @200%）：
+
+- 悬停滑移：主列表块从 y274 → 274/370/430/482 逐帧滑向第 4 行；动作面板块在 y66→178 之间跟随；
+  截图确认块在行**下方**（Canvas 排在 ListBox 之前），文字不被遮。
+- 工具窗展开：`x/y/w/h` 同步变化，**中心恒定 (1368,721)**，171→356ms 共 18 个采样帧，前段慢/中段快/末段慢。
+- 高度过渡：`fav␣` 242→249→305→398→593→624→627（单段 200ms）；剪贴板视图 419→328 有中间帧；
+  ESC 回缩 329→242 有中间帧。
+- `settings` 输入回车 → 打开「PyTools 设置」(1440×1200)。
+- 简洁模式：几何 2–3 帧内到位、高度 90→475 两帧；`--reduce-motion`：高度 242→627 直切。
+- `PyTools.exe --selftest`：**153 全过**（令牌用例已补 `Motion.ListMs` / `Motion.CollapseMs` / `Motion.EaseSym`）。
+
+## 第三轮真机验收反馈与修复（2026-12-02，dev2 → 待验收）
+
+用户对 dev2 的 9 条反馈与处理：
+
+| # | 反馈 | 根因 | 处理 |
+|---|---|---|---|
+| 1 | `fav␣` 进组清单时底部提示条「先隐藏再显示」，看不到列表整体伸缩/提示词右移/徽章出现 | ① 提示条原在列表**下一行**，窗口高补间落后于内容 → 被窗口下缘裁掉，看起来像「藏了又出」；② 高度补间根本没跑（见第 8 行的 `from==to`） | 布局改成「搜索栏 `Auto` + 主体 `*`」两行：`ListArea` 顶对齐 + `ClipToBounds`，`HintBar` 底对齐（锚窗口底边，补间全程可见），列表 `Margin.Bottom` 由 code-behind 按提示条实测高让位；高度补间修好后三段动效一起露出来 |
+| 2 / 7 | 进组/退组左右移不明显，且有闪烁 | ① 位移只有 8px；② `PlayListContextTransition` 先 `Opacity=0` 再淡入——那一帧整块消失 | 位移 8→24（组 ↔ 清单方向相反，其余 `dy=10`）；**去掉透明度变化**，只做 RenderTransform 滑移，作用在 `ListContent` 层 |
+| 3 | 悬停仍然闪，希望「一个只随行高移动的淡色遮罩跟着鼠标」 | `SuppressHoverRow` 在 `AttachRow` 时读取，但 `ItemContainerStyle` 的 Setter **按声明序应用**（`RowFade` 先于 `SuppressHoverRow`），读到的还是 false → 行自带悬停淡入照样挂上，与滑移块双层叠加；另 `HoverSlider` 在鼠标位于选中行时 `Hide()`，跨过选中行必闪一次 | 改成「事件发生时」判定 `GetSuppressHoverRow(item)`，并给属性加变更回调（后置为 true 时把已亮的 `PART_HoverFx` 瞬时熄灭）；`HoverSlider` 不再因选中行隐藏（选中层不透明，天然盖住），并补 `Reset()` |
+| 4 | `Ctrl+Enter` 面板不该让提示条消失，面板右下角对齐提示条、盖住「操作」 | 旧口径是「面板打开即整条隐藏」 | 提示条不再隐藏；`ActionPanel.BottomReserve = 6`（贴提示条本身留 6px 缝），面板把右侧「操作 Ctrl+Enter」盖住，左侧「打开/选择」与清单徽章仍露出 |
+| 5 | cron 展开第二次起没动效，直接闪出完整界面 | 上一轮的高度/几何状态停在 `Manual + 固定 Height`，第二次展开的起点已经是目标尺寸，补间无从谈起 | 新增 `App.NormalizeSummonGeometry()`：收起与冷呼出时强制回到「`SizeToContent=Height` + `Height=NaN` + `MinHeight=0` + 无在途补间」 |
+| 6 | `settings` 只保留这一个别名 | 上一轮给了 4 个别名 | `BuiltinCommands` 的 settings 条目 `Aliases = { "settings" }` |
+| 8 | 偶发「空搜索 + 大片空白」的呼出 | 同第 5 条的几何残留（`Manual` + 冻结高） | 同 `NormalizeSummonGeometry()`；另有兜底：`OnSummonListHeightChanged` 的每条早退分支都会 `SnapWindowHeight()` 交回自动尺寸 |
+| 9 | 未验收不提交 | — | 本轮改动全部留在工作区 |
+
+### 条目 1 真正打通高度补间的过程（关键踩坑）
+
+1. **第一次尝试**：`fe.Measure(width, ∞)` 后读 `DesiredSize`。结果 `from == to` —— 因为窗口此刻是
+   `SizeToContent=Height` 且内容已经排过版，`DesiredSize` 拿到的是上一轮的结果。
+2. **第二次尝试**：临时回 `SizeToContent=Height` + `UpdateLayout()` 读 `ActualHeight`。仍然 `from == to`，
+   原因见下条 —— 窗口在列表变化后的**下一个布局**里就已经被 WPF 自己撑到目标高了，请求到来时已经晚了。
+3. **根因**：`SizeToContent=Height` 的窗口，列表一出现/一换层，WPF 在下一次布局就直接把窗口撑到自然高，
+   补间拿不到起点。**必须在改内容之前同步冻结高度**（`SizeToContent=Manual` + `Height=当前值`），
+   所以 `SummonView` 新增 `ListHeightWillChange` 事件，在 `SetListVisible` 改可见性/换层**之前**发。
+4. **测量口径**：冻结后节点仍可量——`Measure(width, ∞)` 让星号行按内容自然排布，
+   但 **`FrameworkElement.DesiredSize` 已包含 `Margin`**（阴影呼吸区 36+40），再加一次会高出 76 DIP（实测 705.2 vs 629.2）。
+5. **飞行中改目标**：快速输入会连发多次请求（应用结果 → 清单态），必须从「当前飞行高度」重定向到新目标；
+   若新目标恰好等于当前高度且**补间在飞**，要就地停住而不是 `SnapWindowHeight`（后者会取消动画、瞬间跳到自然高，看着就是直切）。
+   用 `_heightTweening` 标志区分这两种情形。
+6. **列表被压扁 → 滚动条闪一下**：补间期间窗口比内容矮，星号行会把 `ListBox` 压扁，内部滚动条出现又消失。
+   `PinListAreaHeight()` 在补间期间把 `ListArea.Height` 钉成自然高（超出部分由 `ClipToBounds` 裁掉），
+   补间结束（`Motion.ListMs + 60`）解除。
+7. **收起是「先清空再缩」还是「一起缩」**：立刻清 `ItemsSource` 会露出一帧「空列表 + 还很高的窗口」。
+   `DeferCollapse()` 把清内容延后到补间结束；但这样量自然高会量到「还挂着列表」的自己，
+   所以收起方向的终点改由 `MeasureCollapsedHeight()` 量（临时把 `ListArea` 与 `HintBar` 都按隐藏算，同一同步块内还原，不落帧）。
+
+### 第三轮探针自验（`.Probe` 锁，本机 2880×1800 @200%）
+
+- `fav␣` 展开：`131.5 → 132 → 159 → 203.5 → 297 → 313.5`（DIP，逐帧单调）；逐帧截图确认提示条常在、
+  「收藏夹」徽章出现、无滚动条、行被窗口下缘裁切而非压扁。
+- 收起（Esc）：`313 → 121` 有中间帧，内容跟着窗口一起缩（截图可见列表行仍在、被底部裁掉）。
+- 进组（收藏夹「素材」）：高度 `626 → 630 → 660 → 772 → 831 → 835`（px）；选中行左缘 `140 → 128 → 98`
+  （≈21 DIP 横移），确认滑移方向与幅度。
+- cron 连开三次：三次都是 `ms=220` 且 `x/y/宽/高` 有连续中间帧（上一版第二次起是直切）。
+- 动作面板：`BottomReserve=6` 后整屏截图确认面板压住右侧「操作 Ctrl+Enter」，左侧提示仍可见。
+  面板是 WPF `Popup`（独立 HWND），`PrintWindow` 抓不到，必须整屏 `BitBlt`。
+- `settings` → 命中「设置」；`prefs` / `option` → 无匹配。
+- `--reduce-motion`：进组高度 `627 → 835` 一步到位（无中间帧）。
+- 反复呼出/收起 3 轮：每次呼出都是 `1280×242`（= 121 DIP 空态），无几何残留。
+- `PyTools.exe --selftest`：**153 全过**。
+
+## 第四轮真机验收反馈与修复（2026-12-03，dev3 → dev4）
+
+用户 7 条反馈（含 1 条崩溃、1 条要求日志），逐条根因与修法：
+
+| # | 反馈 | 根因 | 修法 |
+|---|---|---|---|
+| 1a | 进 `fav␣`/`wf ` 后列表项**向下弹一下** | `PlayListContextTransition` 对非组上下文用 `dy=10`（自下 10px 滑入），与高度展开叠加 | 上下文切换**只做高度展开**，不做纵向位移；横向滑移只留给「进组 / 退组」 |
+| 1b | ESC 退出时列表项**滞留一闪**（背景已消失） | 三层叠加：① `DeferCollapse` 延迟 240ms 清内容；② 收缩期 `UpdateHintBar` 已按新上下文把徽章摘掉（内容还在、上下文先走）；③ 补间结束 `SnapWindowHeight` 交回 `SizeToContent=Height` 时列表还没清 → 窗口按内容自然高**回弹一帧**（实测 626→563→242→**627**→242） | 收缩期跳过 `UpdateHintBar`（提示条/徽章留到收尾一起换）；新增 `CommitPendingCollapse()`，由 `SnapWindowHeight` 在交回自动尺寸**之前**调用——时序精确，不再靠猜 240ms |
+| 2 | 非首次呼出后进任何列表功能**有机率崩溃** | 无全局异常捕获：WPF `Dispatcher` 异常与后台线程异常都没人接，CLR 直接杀进程，日志一片空白（无法定位） | `InstallCrashHandlers()`：UI 线程异常落完整堆栈后 `Handled=true` 继续跑；后台异常落日志；日志未初始化时退化为 exe 旁 `crash.log` |
+| 3 | 剪贴板退出时列表**退回上一个结果再消失** | 同 1b：`ShowSummon()` 切视图时 `ResetForSummon()` 走的是延迟收起，旧列表还挂 200ms+ | `ResetForSummon` 置 `_resetting`，`SetListVisible` 走「立即清 + 不发高度补间」分支（切视图的几何由 App 统一接管） |
+| 4 | 进出组左右移**看不出来** | 位移 24 DIP 太短；且数据换完才播，没有旧内容作参照 | 48 DIP、时长沿用 `Motion.ListMs`（200ms）；**不叠透明度**（淡入会把整块冲淡、反而吃掉方向感） |
+| 5 | 悬停高亮**消失再显示**（要求单一遮罩平滑移动） | `MotionFx.Fade` **无条件先 `BeginAnimation(null)` 再补间**——撤动画那一刻 `Opacity` 从动画当前值跳回基值 0，于是每次移动都「归零再淡入」。HoverSlider 每次 `Place` 都调它 → 跨行必闪。另：`MouseMove` 拿不到行（落在行间空隙/内边距）就 `Hide()`，行→空隙→下一行 = 淡出再淡入 | ① `Fade` 改为**先读当前有效值、落成基值再补间**（全局受益：中途打断不跳帧）；② `HoverSlider` 已显示时**只动位置、绝不碰透明度**；③ `MouseMove` 拿不到容器时**保持原位**，只有真正 `MouseLeave` 才隐藏 |
+| 6 | 收窗后呼出**带上次结果再消失** | 同 3：`ResetForSummon` 的延迟收起 + `CompleteHide` 后没清 | `CompleteHide` 在 `Hide()` 之后调 `PrepareForHide()`（停延迟计时器 + 清列表 + 复位提示条）；隐藏后清，一帧都不落 |
+| 7 | cron **多开几次后没有打开动效** | 未复现：连开 5 次（含收窗→热键呼出）日志每次都有 `tool size mode animate ms=220` 且逐帧采样 `640×210 → 760×560` 连续。推测观感来自「内容在补间过半才从 0 淡入」= 前 110ms 是空窗在放大、然后内容突现 | `FadeInContentAfterResize` 改为**第一帧就 60% 可见、立即起淡入**（内容跟着窗口一起露出来）；崩溃取证日志用于后续确认 |
+
+### 第四轮探针自验（`.Probe` 锁，本机 2880×1800 @200%）
+
+- 退清单（Esc）：`626 → 563 → 242 → 242 → 242`（物理像素），**回弹帧消失**；中间帧截图确认提示条与「收藏夹」徽章仍在、列表被裁在提示条上缘。
+- 进清单（`fav␣`）：`522 → 522 → 616 → 626` 单调，无回弹、无纵向弹跳。
+- 收窗后热键呼出：首帧即 `242`（121 DIP 空态），**不再带上次结果**。
+- 剪贴板 Esc 退出：`329 → 315 → 247 → 242` 单调收缩，无「退回上一个结果」。
+- 进组：高度 `627 → 732 → 833`；选中行左缘随位移变化（200% DPI + `PrintWindow` 30ms/帧，横移中间帧抓不全，交由真机验收）。
+- 悬停采样（行间来回 40 次）：行底色稳定为 hover 色，仅 1/20 采样落在块滑动途中的空隙（属位移过程本身，非「灭掉再亮」）。
+- 崩溃复现：12 轮「呼出→fav␣→进组→退组→退清单→收窗」、120 次真实光标扫动 + 翻页、60 步混沌操作（随机打字/回车/Esc/上下/空格/鼠标点击）**均未复现**。等真机 `crash.log`（dev4 起生效）。
+  → **dev5 期间由 `crash.log` 抓到真根因（`HoverSlider` 把 `InputHitTest` 的 null 传给 `ContainerFromElement`），已修，见「第五轮」节。**
+- `PyTools.exe --selftest`：**153 全过**（Debug / Release 各一次）。
+
+## 第五轮真机验收反馈与修复（2026-12-03，dev4 → dev5）
+
+用户 3 条反馈 + 1 条日志诉求：
+
+| # | 反馈 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 剪贴板工具的**鼠标滑动高亮**与主列表/动作面板不一致，且**没有底部提示栏**——为什么这么特殊 | 剪贴板视图是独立视图，历史包袱：行模板自带 hover 底色（没有 `HoverSlider` 滑移块）、底部没有 `HintBar`、也没有模式徽章 | 全面对齐主列表：① 两行 Grid 结构（`Auto` 搜索 + `*` 主体，`HintBar` 底对齐浮层）；② `HoverSlider.Attach` 挂滑移块；③ 行容器改走 `MotionFx.RowFade` + `SuppressHoverRow` 附加属性（与主列表同一套，含 Setter 声明序陷阱）；④ 底部提示栏加 `ModeBadge`「剪贴板」+ 粘贴/选择/翻页三段提示 |
+| 2 | 测 cron 时**多次开关后主界面卡住一段时间**，不易复现 | `Foreground.Restore` 在 UI 线程上同步采样（`CompleteHide` 收尾调用）：`3 次尝试 × 5 采样 × 100ms`，**恢复验证失败时最坏阻塞 1.5 秒**。窗口此时已隐藏，表象就是「下次呼出/输入没反应」；失败与否取决于焦点竞争 → 正是不易复现的原因 | ① 采样收紧到 `3 × 30ms`；② 加重试链总预算 `TotalBudgetMs = 300`，超预算立刻收手；③ 超过 120ms 记 `WARN`（不依赖 `--debug`），下次卡顿时日志能直接指认 |
+| 3 | 列表条目数**变多变小没有动效**：变少时「项目已变少、下面一段空白，然后才缩」；变多时「突然变长」 | 两个方向被同一条补间处理。变少方向天生会留空白——内容已按新条目数排好、窗口还停在旧高，补间越长空白越久 | **按方向分流**：变少 **直切贴合**（`ListHeightChanged(0,0)` 交回 `SizeToContent`，同一 dispatcher 操作内完成，不落空帧）；变多走补间（`Motion.FilterMs` 110ms）。剪贴板视图同口径（`ContentHeightChanged` 带 `bool shrinking`） |
+| 4 | 「dev 版是否有运行日志」 | — | 日志本来就有（exe 同目录 `logs\pytools-YYYYMMDD.log`），但关键取证行是 `DEBUG` 级、正常使用不落盘 | 新增 `Core/UiLagMonitor.cs`：400ms 一拍，间隔 >800ms 即写 `WARN`（停顿毫秒 + GC 三代计数 + 工作集）。前台恢复阻塞同样升到 `WARN`。两者都**不需要 `--debug`** |
+
+### 顺带定位：上一轮「非首次呼出后进列表功能有机率崩溃」的真根因
+
+dev5 自验期间 `crash.log` 抓到 4 次同一异常（11:40:48、11:41:22 各两次）：
+
+```
+System.ArgumentNullException: 值不能为 null。参数名: element
+   在 System.Windows.Controls.ItemsControl.ContainerFromElement(ItemsControl, DependencyObject)
+   在 PyTools.Core.HoverSlider.OnGeneratorStatusChanged(...)   HoverSlider.cs:行号 100
+   在 System.Windows.Controls.ItemContainerGenerator.SetStatus(GeneratorStatus)
+   在 System.Windows.Controls.VirtualizingStackPanel.MeasureOverrideImpl(...)
+```
+
+- **根因**：`HoverSlider.OnGeneratorStatusChanged` 把 `_list.InputHitTest(p) as DependencyObject` 直接交给
+  `ContainerFromElement`。鼠标不在任何行上时（列表底部空白、行间空隙、滚动条、右侧内边距）`InputHitTest` 返回 **null**，
+  而 `ContainerFromElement` 对 null 参数抛 `ArgumentNullException`；这个回调是在**布局过程中**触发的
+  （`MeasureOverrideImpl` → `BatchGenerator.Dispose` → `SetStatus`），异常从 `MeasureOverride` 里抛出，
+  一次布局直接报废 —— 这就是「有机率崩溃 / 卡住」的来源，触发条件纯看鼠标恰好停在哪儿，所以「不易复现」。
+- **修法**：① 两处命中测试都先判 null；② 整个回调体延迟到 `DispatcherPriority.Background`
+  再执行（不在测量期间改子元素几何），并在一拍之后重新确认生成状态与命中结果。
+- 修后 40 步混沌压测（随机打字/回退/上下 + 每步 3 次光标落点覆盖行/空隙/底部空白/右侧）+ 4 轮过滤重建，
+  `crash.log` **不再出现**。
+
+### 第五轮探针自验（`.Probe` 锁，本机 2880×1800 @200%）
+
+- 同层过滤**变少**（`co` → `con`，1259 → 835 物理像素）：首个采样帧即为 `835`，**无空白中间帧**。
+- 同层过滤**变多**（`con` → `co`，834 → 1259）：`834 → 844 → 874 → 933 → 1046 → 1116 → 1259`，约 200ms 单调上升（`FilterMs` 110ms + 末段重定向）。
+- 结构转场**0 → N**（空查询 → `o`）：`242 → 250 → 341 → 456 → 625 → 875 → 998 → 1225 → 1250`，约 220ms。
+- 清空查询 N → 0：`1258 → 1225 → 1159 → 1052 → 875 → 765 → 440 → 275 → 242`，单调收缩；收缩期内容延迟清（`DeferCollapse`），空闲区没有先空掉。
+- 剪贴板视图（`PrintWindow`）：搜索框占位正常、选中行高亮块与主列表同款、底部提示栏含「剪贴板」徽章 + 粘贴/选择/翻页；行到提示栏无空白、无裁切。
+- `PyTools.exe --selftest`：**153 全过**（Debug / Release 各一次）。
+- ⚠ **本轮探针环境限制**：验证时桌面会话处于锁屏（`GetCursorPos` 恒 `0,0`、`SetCursorPos` 返回 0、
+  `OpenInputDesktop` 返回 0），真实光标/键盘交互不可用。因此涉及**真实悬停**的手感（滑移块跟手、行间来回）
+  本轮无法自验，需真机确认；其余结论均来自 `PrintWindow` 渲染帧 + `GetWindowRect` 真实几何，不受影响。
+  另注：`--probe --debug` 冷启动时窗口 Opacity 停在 0（不进 `ShowShell` 的淡入路径），
+  屏幕 `BitBlt` 只会拍到壁纸、`WindowFromPoint` 也命不中它——要抓画面必须用 `PrintWindow`。
+
+### 关于日志（回复用户「dev 版是否有运行日志」）
+
+有，位置固定：**exe 同目录 `logs\pytools-YYYYMMDD.log`**（按天滚动，`--debug` 才写 DEBUG 级）。
+dev3 及更早的构建在崩溃时**不会留下任何痕迹**（没有全局异常捕获），所以「进列表功能崩掉」在日志里只有操作序列、没有堆栈；
+dev4 起崩溃会额外写 exe 同目录的 `crash.log`（含完整堆栈与 InnerException）。
+dev5 起新增两条**正常使用也会落盘**的 WARN：`ui lag Nms gc=a/b/c ws=NMB`、`foreground restore 阻塞 UI 线程 Nms`——
+cron 卡顿复现时把这两行发我即可定位。
+
+## 第六轮真机验收反馈与修复（2026-12-03，dev5 → dev6）
+
+反馈原话：「进入退出不同列表时的左移右移这次修改后动画好像没有上一次那么顺畅，会有卡顿的感觉」。
+
+### 根因（逐帧取证，非主观）
+
+在 `CompositionTarget.Rendering` 里逐帧读 `ListContent.RenderTransform.X` 与窗口物理高，得到两组事实：
+
+1. **位移整段冻结**。dev5 进组瞬间：`slide` 起手后首帧 `x=48.0`（起点），随后 **190ms 内 33 帧全是 `x=48.0`**，
+   然后一帧跳到 `0.8`、再 `0.0`——内容先被推到右边**定住**，最后「啪」地归位。这不是掉帧，是动画时钟被饿死。
+2. **窗口几何补间的步进是 3~4ms 一次**。`SetWindowPos`（`AnimateWindowBounds` 的 `StepBounds`）每帧都会强制
+   整窗重新合成，而重新合成又会再次触发 `Rendering` → 自激成 600fps 级的整窗重合成风暴（200% DPI 下最贵）。
+   同一个转场里，**窗口边缘 12 步 / 17ms 推进，位移只有 7 步 / 27ms**——两个速度并存，观感就是「内容在抖」。
+   位移之所以只有 7 步，是因为它的值来自 WPF 动画时钟（`DoubleAnimation` + `TranslateTransform`），
+   这个时钟在上述风暴里只按约 37fps 推进；风暴更凶时直接停摆。
+
+对照组（`PYT_NO_BOUNDS` 关掉几何补间）：同一转场位移 `48 → 37 → 20.2 → 14.2 → 9.5 → 6.0 → 3.5 → 1.8 → 0.7 → 0.2`，
+每帧 16~18ms 推进——**证明卡顿是「与几何补间并存」造成的，不是横移本身**。
+
+为什么「上一次（dev4）更顺」：dev4 的 `RequestHeightTween` 走 `BeginInvoke(Loaded)` 延后一拍起补间，
+风暴晚 ~60ms 才开始，冻结落在位移中段（看着像「走一半卡一下」）；dev5 改成同步测量后两者同帧起跑，
+冻结把整段位移吞掉，观感退化成「推过去、定住、跳回来」。
+
+### 修法
+
+1. **`StepBounds` 节流到 10ms 一次**（`BoundsStepMinMs`）：同一时刻只允许一次 `SetWindowPos`，
+   打掉自激风暴（末帧不受限，终值必写）。风暴一停，动画时钟自然恢复；这一条同时也省掉大量无谓的整窗重合成。
+2. **平移补间不再用 `DoubleAnimation`**：`MotionFx.SlideXY` 改成自己按 `CompositionTarget.Rendering`
+   （+ 16ms `DispatcherTimer` 兜底，窗口不可见时 Rendering 会停）逐帧写 `RenderTransform`，
+   进度用 `Stopwatch` 自算。位移与窗口边缘从此同帧推进，也不再有「动画时钟被饿死」这一类故障。
+3. **首帧才起表**：切层这一刻 UI 线程还要做布局 / 冻结 / 起几何补间（实测 40~55ms），提前起表会把这段
+   空转算进动画时长——第一帧内容已经走到中途，看起来是「跳一下再走」。现在首帧落起点、次帧起算。
+4. `ResetForSummon` 里把 `ListContent` 的横移归零：上一次呼出被打断时，位移可能停在半路（原来没有复位）。
+
+### 第六轮取证数据（本机 2880×1800 @200%，Release）
+
+- 修复前：位移 **7 步 / 均 27ms / 最大 50ms**，其中整段冻结 190ms。
+- 修复后：位移 **14~15 步 / 均 10ms / 最大 22ms**，窗口高度 **12~14 步 / 均 16ms**，两者同帧、单调推进：
+  `48 → 31.6 → 29.6 → 22.5 → 16.4 → 15.2 → 10.7 → 6.9 → 6.2 → 2.0 → 0.9 → 0.7 → 0.3 → 0`。
+- 切层内部耗时拆分（Release）：`ctx 2ms / hint 6ms / freeze 14ms / pin 6ms / measure 0~1ms / 起补间 9~19ms`，
+  合计 40~55ms——这是转场固有的起手延迟（dev4 也有，只是被延后一拍藏到了中段），不是本轮引入。
+- 转场结束截图：条目贴左、无残留偏移、无裁切，徽章「收藏夹 · 建材」与提示栏正常。
+- `PyTools.exe --selftest`：**153 全过**。
+
+### 遗留口径（写清免得下轮再踩）
+
+- 几何补间期间 WPF 动画时钟仍只有 ~37fps（这是环境事实，不是本次能改的）。所以**同期的其他 WPF 动画**
+  （徽章宽度展开、提示条淡入）在这一段仍比理想略粗；本轮只把「横移」这一条改成自帧驱动。
+  若后续觉得徽章/提示条在同一转场里也跳，照 `MotionFx.SlideXY` 的做法改写即可。
+
+## 第七轮真机验收反馈与修复（2026-12-03，dev6 → dev7）
+
+### 反馈
+
+用户：主搜索输入时没有防抖，有动效后不同状态让动效反复执行——「想输入 wf，输入 w 时长列表开始展开到
+最大高度，动效过程中输入 f 得到短结果，动效在展开过程中开始收缩，观感好像不太好」。建议加防抖，
+并特别指出 **关闭动效时应减少防抖时间**。
+
+### 设计取舍（为什么没有防抖「查询」）
+
+先查现状：主搜索**没有任何防抖**——每键立即 `Task.Run` 异步过滤、立即回贴（2.1.1 为「输入不卡」定的路径，
+当初为了跟手感把 50ms 防抖撤掉了）。
+
+没采用「延迟查询结果」的传统 debounce：用户抱怨的是**窗口几何动效反复被打断**，不是结果内容迟到；
+而且内容立即回贴能保住「字母上屏即见结果」的跟手感。所以分两层：
+
+- **内容层不变**：每键仍立即异步过滤、立即回贴（代号取消照旧）。
+- **几何层合并**：只把「窗口要变高」推迟到连打停顿 `Motion.InputSettleMs`（120ms）后一次性落地；
+  「变矮」仍直切、不进合并窗（窗口比内容高就会露空白，等合并窗等于等一段空白）。
+- 合并窗有 `CoalesceBudgetMs = 460` 上限：长查询期间窗口不能一直停着不动。
+- 截止时刻按**按键时刻**起算（`_lastKeyTicks`），不从后台结果回贴起算——回贴本身要 ~30ms，
+  从回贴起算会把首字符白白多等一遍。
+- **关闭动效时防抖自动归零**：`Motion.InputSettleMs` 在 `Theme.Lite.xaml` 为 0；
+  且 `TryCoalesceGrow` 用 `MotionFx.MoveMs` 读取（系统关闭「显示动画」或 `--reduce-motion` 时 `MoveMs` 归零），
+  `settle <= 0 || ms <= 0` 直接返回 false → 不合并、立即贴合，与旧行为完全一致。
+
+### 顺带修掉的两个问题
+
+1. `SetListVisible(bool, bool coalesce)` 的 `coalesce` 参数**定义了却没用**：合并窗对所有变高路径生效，
+   进组 / 退组 / Esc / 动作面板收起等明确操作也被平白延迟 120ms，会把第六轮刚修好的
+   「横移与窗口同帧推进」时序又拖慢。修：只有键入路径（`RefreshResultsAsync`）传 true 才进合并窗；
+   同步路径（`RefreshResults`）、`EnterFavoriteGroup → RefreshFavoriteGroup`、
+   `EnterModeList → RefreshModeList` 全部立即落地。
+2. `ResetForSummon` 补 `CancelPendingGeometry()`：异常 / 探针直启路径不经过 `PrepareForHide`，
+   上次连打残留的合并窗不能带进新一轮呼出。
+
+### 第七轮实测（`.Probe` 锁，本机 2880×1800 @200%）
+
+外部 `GetWindowRect` 逐帧采样四种键入场景（起点都是空态 242）：
+
+| 场景 | 高度曲线 | 结论 |
+|---|---|---|
+| A 单字 `w` | 242 保持到 ~170ms，170→324ms 单调展开到 1258 | 一次展开，无反复 |
+| B 三字连打 `w/o/r` @80ms | 242 保持到 ~395ms，一次性到最终短结果 695 | **中途未开到最大**，正是用户要的 |
+| C `w` 稳定 500ms 后 `q` | 190ms 展开到 1224 → 543ms 直切 351 | 变矮直切 |
+| D 慢打 `w` → 250ms 后 `q` | 168ms 展开到 1224 → 425ms 直切 351 | 慢打仍会打断已在跑的展开，见「遗留」 |
+
+`--reduce-motion` 对比（单字 `w`，窗口几何首次变化）：
+
+- 正常模式：**157~170ms**（120ms settle + ~20ms DispatcherTimer 误差 + ~40ms 起补间开销）。
+- `--reduce-motion`：**54~66ms，且一帧直切到 1259**（无 settle、无补间）→ 用户第 3 点成立。
+
+`PrintWindow` 视觉核验：连打结束态 `wf` 4 条结果、底部提示栏「打开 ↓ 选择 Ctrl+1…0」完整、
+末行到提示栏无空白无裁切；合并窗中间态（85ms）窗口仍冻在空态 242、只有搜索框（列表与提示栏待展开）。
+
+`--selftest` **153 全过**（Debug / Release 各一次）。
+
+### 遗留口径
+
+- 合并窗期间窗口冻结在**空态高度**，列表区没有空间，所以这 120ms 内看不到结果（只有搜索框里的字母）。
+  这是「防抖等待」的固有观感，不是丢结果；停顿后一次性展开到最终条目数。
+- 慢打（两键间隔 > settle）时，第一次展开的补间已经起跑，第二键仍会打断它；但变矮是直切、
+  不会反向补间。若用户觉得这类场景仍跳，下一步可把「查询」也做 debounce（代价是结果也要等 settle）。
+- 三种「关闭动效」口径都验过：简洁模式（Lite 令牌 0）、系统关闭动画（`MoveMs` 归零）、`--reduce-motion` 探针。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev7-win64.zip`（单 exe），**工作区未提交、未打 tag**，等真机验收。
+
+## 第八轮真机验收反馈与修复（2026-12-04，dev7 → dev8）
+
+### 反馈（4 条，附 2 张剪贴板截图）
+
+1. **列表空间显示不完整**：剪贴板工具列表无法完整显示整个列表项。
+2. **ESC 退回主搜索时列表闪烁**：进 format/encode 再按 ESC，列表在搜索框下面闪一下。
+3. **两种进工具入口行为不一致**：在 tools 列表里进工具是「从当前高度展开」，直接在主搜索框输入工具
+   指令进入是「窗口先上移再展开」。
+4. **防抖三连问题**：① 主搜索框光标在文字上屏后先停在原位、再跳到末尾（「主搜索框内容不需要防抖」）；
+   ② 输入时先出长列表、结果变少但列表不变短；③ 期望「列表和内容一起响应，多结果变少结果就列表一起变短」。
+
+### 结论先行：第七轮的方向是错的，整段回退
+
+**同类产品都不给窗口高度做补间。** 本轮核过 Raycast / Alfred / PowerToys Run / Flow Launcher：
+
+| 产品 | 窗口高度 | 结果跟随 | 动效范围 |
+|---|---|---|---|
+| Raycast | 随内容瞬贴，无高度动画 | 即键即现（官方口径 ≤50ms 起步，本地结果几乎同步） | 进入/退出、HUD、行高亮 |
+| Alfred | 随内容瞬贴 | 即键即现 | 结果行淡入、窗口淡入 |
+| PowerToys Run | 随内容瞬贴 | 即键即现 | 窗口淡入淡出 |
+| Flow Launcher | 随内容瞬贴 | 即键即现 | 窗口淡入淡出、行高亮 |
+
+原因很实在：**搜索结果的条目数是用户输入的即时反馈，把它做成 160ms 的动画等于给反馈加延迟**。
+窗口高度是「容器尺寸」，不是「内容状态」——容器跟着内容一起瞬间贴合，用户才不会觉得「结果变了但窗口没变」。
+
+⇒ 第七轮的「键入期几何合并窗」把这两层搞反了：它为了让动效好看，把**反馈本身**推迟了 120ms，
+代价是光标慢半拍、结果变少窗口不变短、列表在冻结期被裁切。整段删除。
+
+### 四条反馈的真根因与修法
+
+**① 光标慢半拍（反馈 4-1）** —— 合并窗在等待期每键同步调 `PinListAreaHeight()`
+（`InvalidateMeasure` + 无限高 `Measure`），占住 UI 线程，光标位置更新被排到后面。
+删除合并窗即消失；`OnSearchTextChanged` 恢复成「只包 Bench，不记按键时刻」。
+
+**② 结果变少但列表不变短（反馈 4-2）** —— 这条**不是**合并窗造成的，是独立的 bug：
+`ApplyListGeometry` 走「变矮直切」分支时 `ListHeightChanged(0, 0)` 交回 `SizeToContent`，
+但上一次**变高**补间钉住的列表高（`_pinTimer` 还没到期）仍然生效 → 窗口按钉住的旧自然高重排，
+表现为「结果已经是 2 条、窗口还停在 38 条的高度」。日志实证：
+`apply geom structural=False ms=160 items=2 last=38` 走了直切却没有解除钉高。
+修：`ApplyListGeometry` 入口**统一**先 `_pinTimer.Stop()` + `UnpinListAreaHeight()`，再判方向。
+
+**③ 直接进工具「先上移再展开」（反馈 3）** —— `App.TargetRectFor` 按**窗口中心**锚定伸缩：
+主搜索小窗（h≈242）→ 工具窗（h≈1120）时，为了保持中心不动，`Top` 会被上推 ~440 DIP，然后才补间高度。
+在 tools 列表里进工具走的是另一条路径，不经过这个居中计算，所以两者行为不同。
+修：改**左上角锚定**——保持 `Left/Top`，向右下展开；只有右下越界工作区时才回退平移。
+实测 `--tool-resize` 全程 `top=600` 不动，高度 8 步 242 → 1120（560 DIP）。
+
+**④ ESC 退回列表闪一帧（反馈 2）** —— `ShowShell` 切走主搜索时只是把 `_view` 从 `Content` 摘下来，
+`ItemsSource` 还挂着旧结果；ESC 回来重新挂上时先渲染了一帧旧列表再走空态重建。
+修：切走时（`!ReferenceEquals(content, _view)`）调 `_view.PrepareForHide()`，把列表与提示栏收干净。
+实测 ESC 连拍中间帧只剩占位「搜索应用…」，无旧结果残影。
+
+**⑤ 列表显示不完整（反馈 1）** —— 本地最终态复现不出：`fav` 最终 `h=523`，末行与副标题都完整，
+`UpdateBarReserve()` 已按提示栏实际高（`Measure` 后的 `ActualHeight`）让位。
+判定为**动效中间态**——窗口冻结/补间期间列表被 `ClipToBounds` 裁掉末行。合并窗回退后该中间态不复存在。
+⚠ 仍需用户用 dev8 在真实剪贴板场景复核；若仍有裁切，说明问题在动效之外（行高 vs 视口高换算），需另立一轮。
+
+### 修改清单
+
+| 文件 | 改动 |
+|---|---|
+| `Views/SummonView.xaml.cs` | 删除整段合并窗（`TryCoalesceGrow` / `FlushPendingGeometry` / `SinceKey` / `CancelPendingGeometry` / `_geom*` / `CoalesceBudgetMs` / `SetListVisible(bool,bool)` 重载 / `ApplyResults(...,coalesce)` 参数）；`ApplyListGeometry` 入口统一解除钉高 |
+| `App.xaml.cs` | `TargetRectFor` 中心锚定 → 左上角锚定；`ShowShell` 切走主搜索前 `PrepareForHide()` |
+| `Themes/Theme.xaml`、`Theme.Lite.xaml` | 删除 `Motion.InputSettleMs` 令牌及注释块 |
+
+### 第八轮实测（`.Probe` 锁，本机 2880×1800 @200%，物理工作区 2736×1800）
+
+```
+--- A 键入 w→f 高度曲线（起点 242）---
+  t=   0ms  h=242  top=600
+  t= 101ms  h=259  top=600     ← w 的短结果，立即贴合
+  t= 108ms  h=313  top=600
+  t= 115ms  h=259  top=600     ← f 到，变矮直切
+  t= 140ms  h=731  top=600     ← wf 最终态一次贴合
+--- C --tool-resize（top 应保持不变）---
+  t=1105ms  h=252  top=600  …  t=1285ms  h=1120  top=600
+--- D ESC 连拍 ---
+  帧0 h=1120 → 帧1 h=326 → 帧2 h=243 → 帧3 h=242（中间帧无旧列表残影）
+```
+
+`--selftest` **153 全过**（Debug / Release 各一次）。
+
+### 遗留口径
+
+- 主搜索仍是「每键立即异步过滤 + 立即回贴」，**没有查询防抖**——这是 2.1.1 定的跟手感路径，本轮确认保留。
+- 窗口高度**跟随内容直切**（变高变矮都不补间）。`Motion.ListMs / FilterMs` 现在只服务「进组/退组横移」
+  与「行淡入」这类**内容态之外的**转场，不再参与窗口几何。
+- 慢打时高度会随每个中间结果贴一下（如 `w` 的 259 → 再打 `f` → 731），这是「即时反馈」的正常外观，
+  不是反复动画；同类产品同样如此。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev8-win64.zip`（单 exe），**工作区未提交、未打 tag**，等真机验收。
+
+## 第九轮修复（2026-12-07，dev8 → dev9）：输入法预输入期间不响应
+
+### 反馈
+
+用户查 Tools3000 参考调研后回三条：
+
+1. **列表不改动、窗口不做可改尺寸** —— 确定不做（Tool3000 的固定视口路线关掉）。
+2. **秒贴不做** —— `Alt+数字` 已被其他工具占用。
+3. **Esc 实测正常**（中文输入法下既不误收窗、也不会收不掉窗），但**发现真问题**：
+   「输入法预输入时主界面依然会进行匹配」，v1 专门适配过（composition 期间不响应），v2 漏了。
+
+### 排查过程（为什么不是「加个 isComposing 判断」这么简单）
+
+先在 WPF 里找「组字中」信号，两条路都试过：
+
+| 候选方案 | 实测结果 |
+|---|---|
+| `HwndSource.AddHook` 收 `WM_IME_STARTCOMPOSITION` / `WM_IME_ENDCOMPOSITION` | **收不到**。同一钩子收自定义 `WM_APP` 消息正常 ⇒ WPF 在用户钩子之前就把 IME 消息消化了。**这条路作废** |
+| `TextCompositionManager` 的 Start / Update / Input | 可用。实测：`TextInputStart` **普通打字也发**（起→止间隔 ~2ms）；`TextInputUpdate` **只有输入法组字才发**（打 `w`、`wf` 全程 0 条 update） |
+
+另外确认：微软拼音走 TSF，`ImmGetContext(hwnd)` 在本机返回 0（IMM32 无上下文），
+所以「跨进程用 `ImmSetOpenStatus` 逼出组字」这条路也不通 —— 组字场景**无法在探针环境复现**，
+只能靠「普通打字走同一状态机」来验证接线是否正确。
+
+### 实现（`Core/ImeGuard.cs`）
+
+- 状态机：`TextInputStart` 起 → `TextInputUpdate` 续（顺带把自愈计时推后）→ `TextInput` 止。
+- 「止」在 Preview 侧到得太早（此刻 TextBox 还没把上屏文本写进文档），所以**延后一拍**
+  （`Dispatcher.BeginInvoke(..., DispatcherPriority.Normal)`）执行；用 `_stage` 序号作废
+  「期间又起了新合成」的旧回调，连打不会把下一段的状态清掉。
+- 兜底：`LostKeyboardFocus` 立即解除（切窗口时可能收不到止信号）、2.5s 自愈（宁可多刷一次，不能永久停摆）。
+- 视图侧各两行：刷新入口判 `IsComposing` 就挂起并记 `_imePending`，`Ended` 时补一次刷新。
+- 接入三处「文本即过滤」的面：`SummonView`（主搜索，含收藏/工作流/工具清单/引擎前缀态）、
+  `ClipboardView`（过滤框）、`ActionPanel`（动作过滤框）。切走 / 重置时清 `_imePending`。
+
+### 实测（Debug，本机 200%，用普通打字做对照）
+
+```
+空态 242 → 打 w 立即 1259 → 打 wf 变 731 → 退格清空 242
+日志：起 09:02:27.456 / 止 09:02:27.459 / filter 'w' 09:02:27.469（每键只过滤一次，用的是最终文本）
+```
+
+动作面板（独立 Popup HWND）同款验证：打 `c` 后面板从 1259 收缩到 364，无错误日志。
+`--selftest` **153 全过**（Debug / Release）。dev9 包冒烟：解包 exe 跑 `--query=fav`，
+窗口 1280×523、两行入口 + 提示栏完整、0 条 ERROR。
+
+### 代价与口径
+
+- 每个字符的实际过滤**晚 ~3ms**（同一个输入节拍内）——这是「起→止」统一走一条路的成本；
+  换来的是组字期间**零中间刷新**，不会拿拼音去匹配。
+- 边界：输入法组字中途按 Esc 取消 → 只刷新回上一次文本的结果；组字期间点别处 → 焦点离开即解除。
+- 未接入的过滤框：`FolderSearchView`（快搜）、各工具视图的编辑框（format/encode/regex/diff/命名等）——
+  它们的文本变化只影响自身预览，不产生「拿拼音搜索」的观感问题，先不动。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev9-win64.zip`（单 exe），**工作区未提交、未打 tag**，等真机验收。
+
+## 第十轮修复（2026-12-07，dev9 → dev10）：不建 composition 的输入法
+
+### 反馈
+
+dev9 装到真机后：**微软五笔正常了，但用户自装的「亨利五笔」预输入时仍然触发搜索**（附截图：
+搜索框是 `imya` + 候选窗「1 测试」，下面列表已经出现「用 Google 搜索「imya」」）。
+
+### 根因（探针实测：三个输入法，两种事件形态）
+
+用 `--probe --debug` 逐轮 `Win+Space` 切换输入法、各打一遍 `imya`，把 WPF 收到的文本合成事件摊平：
+
+| 输入法 | `ImeState` / `ConversionMode` | 事件序列 | 后果 |
+|---|---|---|---|
+| 英文键盘 | Off / Alphanumeric | `start text='i'` → `input text='i'`，无 CompositionText | 普通打字（应即时过滤） |
+| 微软五笔 / 微软拼音 | On / Native | `start comp=''` → `update comp='i'` → `update comp='im'` … → `input text='imya'` | 挂起正常 ✅ |
+| **亨利五笔** | **On / Native** | **`start text='i'` → `input text='i'`，全程无 update、无 CompositionText** | **与英文打字逐字节相同，拦不住** ❌ |
+
+也就是说亨利**根本不建 TSF composition**：它把每个编码字母直接写进文档，WPF 侧看到的就是
+「每键一次 `start` + `input`」。而我们的状态机把这一对当成「一次合成结束」，`End` 之后
+`Ended` 主动补了一次刷新 —— **拿编码串去搜了一次**，四键就是四次。
+
+⚠ 顺带纠正 dev9 那条「`TextInputUpdate` 只有组字才发」：它只对**走 composition 的输入法**成立，
+不能当作通用判据。
+
+### 实现（`Core/ImeGuard.cs` 加第二条通道）
+
+保留 ① 合成事件（精确，且能正确处理"组字中途一直不选词"的长拼音），新增 ② **编码态静默窗**：
+
+- `ShouldDefer()`：视图每次 `TextChanged` 调用（顺带更新文本基线）。`IsComposing` 直接挂起；
+  否则判 `IsImeCodeAppend(prev, text)` = 中文模式（`ImeState.On` 且非 `Alphanumeric`）
+  + 末尾追加了一个 ASCII 字母 + 前缀未变。
+- `End("commit")` 时若 `IsImeCodeTextNow()`（中文模式 + 文本末尾是 ASCII 字母）→ **不补刷新**，
+  转入静默窗（`CodeSettleMs = 320`），连打会不断重置，停手才刷一次。
+- 英文键盘（`ImeState.Off`）和输入法英文模式（`Alphanumeric`）**完全不进入这条路径**，手感零变化。
+- `Reset()` 供呼出重置 / 切走视图时清基线，三个视图各补一行。
+
+静默窗按 320ms 定：实测 180ms 会被 200ms 间隔的连续输入逐键穿透（每键都等到期 ⇒ 每键刷一次）。
+
+### 实测（Debug，本机 200%）
+
+```
+英文键盘（state=Off）   ：打 imya 四键 → filter 'i' 'im' 'imy' 'imya'（即时，与改动前一致）
+微软五笔（有 composition）：四键 → 0 次 filter
+亨利五笔（state=On）    ：四键 → 打字期间 0 次 filter，停手 320ms 后 filter 'imya' 一次
+按空格插入空格后         ：filter 'imya ' 立即一次（末尾不再是字母 ⇒ 退出编码态）
+剪贴板视图同款          ：打字期间窗口高度 165 恒定，无过滤
+```
+
+`--selftest` **153 全过**（Debug / Release）；dev10 包冒烟 `--query=fav` 0 条 ERROR。
+
+### 代价与已知边界
+
+- 中文输入法下打英文（含 `wf` / `g` 这类指令）会**等到停手 320ms** 或上屏才出结果——
+  这是"预输入不响应"的必然代价；换来的是编码期间列表一动不动。
+- 慢打（两键间隔 > 320ms）仍会每键刷一次：那时用户确实停手了，观感上是"逐字出结果"，
+  与改动前的行为一致，不算退化。
+- 仍未接入：`FolderSearchView`（快搜）与各工具视图的编辑框（只影响自身预览）。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev10-win64.zip`（单 exe，`2.6.0-dev10`），**工作区未提交、未打 tag**。
+
+## 第十一轮：回退 dev10 的「编码态静默窗」（2026-12-07，dev10 → dev11）
+
+### 反馈（四条，附截图）
+
+1. **不管输入什么都延迟响应**——dev10 跑在亨利上（中文模式），每个字符都命中 `IsImeCodeAppend`，全部挂起。
+2. **打 `i`、`m` 后先对 `i` 响应、再对 `m` 响应**——两键间隔大于静默窗时，两段刷新各自落地。
+3. **停手后列表还在弹跳**——静默窗到期的 `Ended` 与 `OnImeCompositionEnded` 都能触发刷新，几何补间被重复启动。
+4. **单条结果的窗口高度显示不全**——延迟刷新打乱了「内容与几何同一条时间轴」，窗口停在中间态被 `ClipToBounds` 裁。
+
+### 判断
+
+这条路径的原理是「宿主用停手时间猜输入法是否还在编码」。在不建 composition 的输入法上，
+它与「用户真的打完字了」在任何时刻都无法区分——要么延迟、要么误判，没有第三种选择。
+而延迟是全局的（中文模式下每个字符都中），代价远超收益。
+
+⇒ 整条通道回退。这类输入法的预输入不响应**只能由输入法侧修**（编码期间维持 `ITfComposition`），
+用户已决定自行修改亨利输入法，PyTools 侧不再做针对性适配。
+
+### 实现（回到 dev9 口径）
+
+- `Core/ImeGuard.cs`：删除 `ShouldDefer` / `IsImeCodeAppend` / `IsImeCodeTextNow` / `_codeSuspect` /
+  `_codeTimer` / `CodeSettleMs` / `RestartCodeTimer`；`End()` 恢复为「无条件触发 `Ended`」；
+  类注释写明这条路径为什么不能走（避免以后再试一次）。
+- 三个视图（主搜索 / 剪贴板过滤 / 动作面板过滤）：`ShouldDefer()` → `IsComposing`。
+
+### 实测（Debug，本机 200%）
+
+```
+键入 i → 1259（t=121ms 起补间）、m → 731（67ms）、y → 419（55ms）   每键即时，无 320ms 等待
+停手 800ms：窗口高度变化 0 次                                      不弹跳
+filter 日志：'i' / 'im' / 'imy' 各一条，间隔等于按键间隔              每键一次、无重复
+单条结果（cron、用 Google 搜索「imy」）：窗口 419，主副标题 + 提示栏完整
+--selftest 153 全过（Debug / Release）
+```
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev11-win64.zip`（单 exe，`2.6.0-dev11`），**工作区未提交、未打 tag**。
+- dev10 作废（未发布、未打 tag，同期内容已被本轮回退覆盖）。
+
+## 第十二轮修复（2026-12-07，dev11 → dev12）：列表最后一项被提示条压住
+
+### 反馈
+
+dev11 真机：**剪贴板列表最后一项显示不全**（附截图）。像素级核算：窗口内高只有 **244 DIP**，
+而两行的正确自然高是 **261.5 DIP**，差 **17.2 DIP** —— 第二条的副标题「默认引擎 · 别名 g」
+被底部提示条横向压住。**是稳定态定格，不是动效中间帧。**
+
+### 两条根因（都有日志/实测实证，缺一条都还会错）
+
+**① `UpdateBarReserve()` 用 `ActualHeight` 给列表让位**（主搜索与剪贴板两份同款代码）
+
+```
+固定态：pin=112  barActual=28.2  reserve=28.2  → 自然高 261.2   ← 正常
+卡住态：pin=112  barActual=28.2  reserve=11.0  → 自然高 244.0   ← 少 17.2
+```
+
+`ActualHeight` 是**上一次 Arrange** 的结果。提示条刚从 `Collapsed` 变可见（或内容刚换）时，
+它还是「只有 `Padding 5+5` + 上边框 1」的 **11 DIP 空壳**，而真实高是 28.2。列表于是只让出 11 →
+最后一行被压 17.2 DIP，窗口也跟着矮 17.2。而且这个错误留白**只在提示条显隐时重算**，
+所以一旦算错就一直留着（用户看到的正是这个定格）。
+
+**② `MeasureNaturalHeight()` 只作废自己，测量缓存复用了旧 `DesiredSize`**
+
+```
+measure natural: total=629.2  listVis=Visible   listDesired=508.2  gridDesired=551.2   ← 展开，正确
+measure natural: total=629.2  listVis=Collapsed listDesired=0.0    gridDesired=551.2   ← 已收起，仍 629.2
+```
+
+子元素确实已经 `Collapsed`（`listDesired=0`），`ContentGrid.DesiredSize` 却还停在 551.2。
+`InvalidateMeasure()` 只把自己标脏；**同一 tick 内第二次无限高 `Measure` 命中缓存**，
+原样交回上一次的 `DesiredSize`（`UserControl` 的模板层 `ContentPresenter` 尤其明显）。
+窗口按这个错值重排 → 高度永久偏短/偏长。
+
+真正的复现条件不是"按键慢"，而是**按键间隔落在补间中段**（50~120ms）：
+探针原用 450ms 间隔、补间已结束，测量是干净的，所以一直没复现；快速连打「测」「试」时
+`seq=1 natural=261.2 → seq=5 natural=244.0`，244.0 正好少了 17.2。
+
+### 实现
+
+- **`Views/SummonView.xaml.cs`**
+  - `UpdateBarReserve()`：`HintBar.Measure(∞)` 后取 **`DesiredSize.Height`**，不再优先读 `ActualHeight`。
+  - `MeasureNaturalHeight()`：**直接量 `ContentGrid`**（绕过模板层吞掉第二次测量），量完再作废；
+    宽度按 `ActualWidth - Margin - BorderThickness` 手算内宽（`DesiredSize` 已含 `Margin`，不能再加）。
+  - 新增 `InvalidateSizeChain()`：`RootBorder` / `ContentGrid` / `ListContent` / `ListArea` /
+    `PART_List` / `HintBar` / 自身一次性全作废——与 `MeasureListAreaHeight` 同口径。
+  - `MeasureCollapsedHeight()`：三行 Visibility 来回切之后补一次 `InvalidateSizeChain()`，
+    否则缓存里存的是「收起态」的 `DesiredSize`。
+  - 新增 `ProbeNaturalHeight()` 供 App 复核（量完即作废，不影响后续布局）。
+- **`Views/ClipboardView.xaml.cs`**：`UpdateHintBar()` 同款改法（这是用户报的剪贴板那条）。
+- **`App.xaml.cs`**：新增 `AuditSummonHeight()` 挂在两处收尾（补间落定、`SnapWindowHeight` 交回自动尺寸后）——
+  窗口高 ≠ 内容自然高就落 `WARN`（`actual=… natural=… -> resnap`）并 `NormalizeSummonGeometry()` 自愈。
+  测量侧已修，这层是兜底：下次真机若还有偏差，日志里能直接看到两个数。
+- **`TweenHeightToContent()`**：无限高测量前先 `InvalidateMeasure()` + `UpdateLayout()`，
+  让约束回到窗口真实值，下一次无限高测量才算「约束变了」、必然重算。
+
+### 实测（Debug + Release，本机 2880×1800 @200%，`.Probe` 锁，`PrintWindow` 截图）
+
+```
+--query="git gui"（2 条）  height fire 209.2 → 261.2，窗口 523px = 261.5   副标题完整，与提示条有间隙 ✅
+--query=g（9 条）          height fire 573.2 → 629.2，窗口 1259px = 629.5  末行完整 ✅
+快速连打 git（80ms 间隔）  窗口 627px = 313.5，3 行全完整                  提示条不再压行 ✅
+收起方向                   collapsed natural=121.0（修复前是 629.2）      ✅
+剪贴板 6 条                939px = 469.5，末行完整、底部留 9 DIP 间隙       ✅
+剪贴板过滤到 1 条          419px = 209.5，行高亮未贴到提示条（间隙 7 DIP）  ✅
+--selftest 153 全过（Debug / Release），selftest EXIT=0
+Release 包复测 --query=git（2 行）  523px = 261.5，末行路径完整、提示条留间隙 ✅
+日志中 0 条 height mismatch WARN（复核没触发过自愈 = 全程高度正确）
+```
+
+### 遗留口径（写清免得下轮再踩）
+
+- 🔴 **`ActualHeight` 是上一帧 Arrange 的旧值，不能用来算布局让位**：要么 `Measure(∞)` 取
+  `DesiredSize`，要么延后一拍再读。提示条这类「刚显隐就参与排版」的元素必踩。
+- 🔴 **`InvalidateMeasure()` 不是「作废子链」**：同一 tick 内换约束再量，必须把测量链整段
+  作废（`InvalidateSizeChain`），否则拿回上一次的 `DesiredSize`。
+- 第一帧 `git gui` 会先量到 209.2（提示条还没排出来），第二帧才 261.2 —— 允许的一次重定目标，
+  有补间吃掉，不是缺陷。
+- ⚠ **对比 Debug / Release 的行数要先看各自 `bin/<配置>/config.json`**：本机 Release 里
+  `v2.webSearchEnabled=false`，同一个 `git gui` 只出 1 行（209.5 DIP），Debug 出 2 行（261.5 DIP）。
+  两边高度不同是数据不同，不是布局错。测量日志现在自带
+  `measure natural: total=… grid=… list=… bar=… reserve=… items=…`，一眼能看出是几行。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev12-win64.zip`（单 exe，`2.6.0-dev12`），**工作区未提交、未打 tag**。
+- dev11 作废（未发布、未打 tag，同期已安装的实例可继续用到本轮验收完）。
+
+## 第十三轮修复（2026-12-07，dev12 → dev13）：Esc 退出时列表一边收缩一边闪
+
+### 反馈（两条 + 一条边界关闭）
+
+1. **进剪贴板后按 Esc**：列表一边收缩一边闪烁，期望不闪。
+2. **所有工具在 Esc 退回主搜索**时同样闪。
+3. 亨利五笔已更新（编码期间维持 `ITfComposition`），**预输入不再触发搜索**——这条边界正式关闭。
+
+### 根因（两条叠加，各自都会闪一次）
+
+**① `ResetForSummon` 的 `_resetting` 罩得太晚**
+
+```csharp
+SearchBox.Text = "";      // ← 这里同步触发 TextChanged → 列表变空 → SetListVisible(false)
+_resetting = true;        // ← 旗标到这才置
+try { SetListVisible(false); } finally { _resetting = false; }
+```
+
+`SearchBox.Text=""`（以及前面的 `ExitToolListModeInternal` 等）已经把列表打空，此刻 `_resetting`
+还是 false ⇒ 走了**正常收起路径**：`DeferCollapse()`（内容延迟清，跟着窗口一起缩）+ `PinListAreaHeight()`
++ 朝「收起态」请求一次高度补间。于是切回主搜索时，**上一轮的搜索结果还挂在搜索框下面**，
+跟着窗口一起缩——用户看到的「列表一边收缩一边闪」就是它。日志实证：
+`height req fire seq=2 natural=313.0 ms=200 (collapsed)`，随后窗口缩到 313 再被 `SizeToContent`
+拉到 121（一次 192 DIP 的突跳）。
+
+**② 换完内容立刻量自然高，拿到的还是上一轮的值**
+
+`ShowShell` 里 `_window.Content = content; reset();` 之后没有任何真实布局，App 就直接做
+「无限高测量」。此时整棵树的 `DesiredSize` 还停在旧内容上——实测列表已 `Collapsed`、子元素
+`DesiredSize` 已是 0，`ContentGrid.DesiredSize` 仍返回 **183.2**（= 43 搜索栏 + 112 列表 + 28.2 让位）。
+工具退出走 `ExitToolSizeMode` → 同样量到 261.2 而不是 121，窗口先补到 261 再跳到 121。
+
+### 实现
+
+- **`Views/SummonView.xaml.cs`**：`_resetting = true` 提到 `ResetForSummon()` 最外层（try/finally 罩住整段）。
+  重置期间的任何列表变化一律走「立刻清 + 不请求高度」，几何全部交给 App 的切视图补间。
+- **`App.xaml.cs`**：新增 `MeasureContentHeight(fe)`，先 `fe.InvalidateMeasure()` + `_window.UpdateLayout()`
+  **跑一次真实布局**，再量；主搜索走 `_view.ProbeNaturalHeight()`（直接量 `ContentGrid`，绕开模板层）。
+  `TweenHeightToContent` 与 `ExitToolSizeMode` 都改用这一个入口。
+
+### 实测（Debug + Release，本机 200%，`.Probe` 锁，8ms 采样窗口高度）
+
+```
+剪贴板→Esc（939px）  939 → 936 → 923 → 723 → 479 → 276 → 244 → 242   单调收，无中途停靠/回弹
+cron→Esc（1120px）   1120 → 1083 → 913 → 729 → 562 → 425 → 347 → 290 → 255 → 242   单调收
+日志                 height req fire (collapsed) 消失；tween height from=469 to=121 一步到位
+--selftest 153 全过（Debug / Release）
+```
+
+观感变化（有意）：退出视图时**列表立刻清空**、窗口平滑缩回输入框；不再有「旧结果跟着缩」。
+
+### 遗留口径
+
+- 🔴 **换完 Content / 清完列表之后，不能立刻做无限高测量**：树的 `DesiredSize` 还是上一轮的，
+  量回来的是旧值（子元素已归零也没用）。必须先 `_window.UpdateLayout()` 跑一次真实布局。
+  这类「量错目标 → 补到一半被 SizeToContent 拉走」的抖动，全都长这个样子。
+- 🔴 视图里的「切换期静默旗标」（`_resetting` / `_resettingToolList` 一类）必须罩住**整段重置**，
+  只罩最后一句等于没罩：前面的清查询就会触发一次正常路径的收起动画。
+- 亨利五笔这条边界关闭：IME 侧已按规范建 composition，`ImeGuard` 的 composition 通道自动接管，
+  PyTools 侧没有任何针对性代码。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev14-win64.zip`（单 exe，`2.6.0-dev14`），**工作区未提交、未打 tag**。
+- dev13 作废（未发布、未打 tag）。
+
+## 第十四轮修复（2026-12-07，dev13 → dev14）：设置窗打开时闪一下
+
+用户反馈「设置窗口打开的过程会闪烁」（同时确认横移/退组/Popup 均正常）。
+
+**逐帧实测（屏幕 BitBlt 采样窗口区域平均亮度，2ms 一次）拿到的原始序列：**
+
+```
+  0ms  49.8  主壳可见（正在淡出）
+ 99ms  33.8  主壳消失
+138ms  24.2  ← 桌面露出来了（设置窗还没出现）
+166ms  24.2  设置窗可见，但内容区几乎全透明
+268→467ms   28.0 → 39.9  内容才慢慢显出来
+```
+
+三段问题叠在一起：
+
+1. **壳的 100ms 淡出制造半透明重叠帧**：151ms 那一帧抓到的是「列表 + 后台窗口文字」糊在一起 ——
+   壳淡出期间是半透明的，后台内容透过来。切到另一个窗口时这个淡出没有任何正面作用。
+2. **壳消失到设置窗 Show 之间 40~60ms 纯后台空档**：设置窗的构造（构建全部导航页控件）发生在
+   `afterHide` 里，即壳已经没了才开始建窗口。
+3. **设置窗自身 200~300ms 整体淡入**：这是 **DWM 的系统窗口过渡**（不是 WPF 的 `Opacity`），
+   窗口先以「空壳」出现、内容再渐显。
+
+**修法（三条，各打一处）：**
+
+- `App.HideSummon(restoreFocus, afterHide, instant)`：新增 `instant` 参数跳过淡出，直接 `CompleteHide`。
+  `settings` / `workflow` 两个切窗口入口改用 `instant: true`。呼出壳淡出只对「收起回桌面」有意义。
+- `App.EnsureSettingsWindow(page)`：把设置窗**构造**提前到 `HideSummon` 之前（壳还可见时），
+  隐藏后 `OpenSettings` 只调 `Show()`，空档缩到一帧内。
+  - ⚠ 预热后 `_settingsWindow` 已非空但未显示，`OpenSettings` 不能用「非空 = 已开着」判活，
+    改用 `IsVisible`；`CascadeSteps()` 同理。
+  - ⚠ **不要在这里 `WindowInteropHelper.EnsureHandle()`**：提前建 HWND 会让随后的
+    `Show()+Activate()` 抛「显示 Window 之前，无法调用 DragMove 或 Activate」（实测）。
+- `SettingsWindow.SetDarkTitleBar`：加 `DWMWA_TRANSITIONS_FORCEDISABLED(3) = 1`，关掉该窗口的 DWM 过渡。
+- `SettingsWindow.FadeInPage(tag, animate)`：**首次显示直切**（`_firstPageShown` 记状态），
+  淡入只留给导航切页。`Window.Loaded` 触发时窗口已经呈现过一帧，再淡入等于「空壳 → 渐显」。
+
+**修复后实测（同一采样口径）：**
+
+```
+  0ms  49.8  主壳
+ 16ms  29.9  设置窗（内容已完整，无空壳期）
+ 33ms  29.9  可见
+[68ms  255    ← 抓屏伪影，见下]
+144ms  45.6  稳定
+```
+
+- 🔴 **68ms 那个「255 纯白」是 BitBlt 伪影，不是真白帧**：同一时刻用 `GetPixel` 直接读屏幕，
+  三点都是 `(28,33,40)` = `#1C2128` 窗口底色。DWM 表面重建的瞬间桌面 DC 的 `BitBlt` 会返回
+  空缓冲区，但显示器显示的是正确内容。**判定「是否白闪」必须用 `GetPixel` 复核**，
+  只看 BitBlt 的均值会把工具伪影当成 UI 缺陷（本轮差点据此改坏）。
+- `--selftest` 153 全过（Debug / Release），EXIT=0。
+- `--settings` / `--settings-page=workflow` 直开路径（托盘同款，不走 `HideSummon`）窗口 1440×1200
+  （720×600 DIP @200%）正常。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev14-win64.zip`（单 exe，`2.6.0-dev14`），**工作区未提交、未打 tag**。
+- dev13 作废（未发布、未打 tag）。
+
+## 第十五轮修复（2026-12-07，dev14 → dev15）：设置窗关闭后再呼出会闪旧内容 + 失焦抢焦点
+
+用户两条反馈：①「关闭设置窗后再打开主界面会闪烁」；②「呼出后点别的窗口，PyTools 会把资源管理器
+又拉到前面，窗口跳来跳去，不能强制切换用户焦点窗口」。
+
+### ① 呼出瞬间闪的是「上一轮的画面」
+
+`--probe` 逐帧抓窗口（`PrintWindow`）+ 屏幕 `GetPixel` 采样，复现到的序列：
+
+```
+ 10ms  屏幕上是「settings」搜索词 + 蓝色选中行「设置」   ← 上一轮的画面
+ 60ms  才变成空输入框
+```
+
+根因在 **DWM 的窗口表面缓存**：`Hide()` 之后 DWM 保留隐藏前最后一张合成表面，`Show()` 时在 WPF
+提交新帧之前先把它显示出来。平时看不出来，因为普通收起是**淡出到 0 再隐藏**，缓存的那张表面是透明的；
+而 dev14 引入的 `HideSummon(..., instant: true)`（切设置窗 / 工作流编辑器）是**瞬间隐藏**，
+`Opacity` 还停在 1 → 缓存的是完全不透明的旧画面 → 下次呼出先闪它一帧。
+
+验证过的几条死路（都无效，记下来省下一次重复）：
+
+| 试法 | 结果 |
+|---|---|
+| `CompleteHide` 里 `Opacity = 0` 再 `Hide()` | 无效：WPF 在完全透明时整帧跳过提交，缓存不变 |
+| `Opacity = 0.01` + `Loaded` 后淡入 | 无效：WPF 首帧提交要 40~60ms，期间旧表面照样亮着 |
+| `ContentRendered` 作为「首帧已上屏」判据 | 不可靠：冷启动 9ms 就触发，切窗后又迟迟不来 |
+| `CompositionTarget.Rendering` 计两帧 | 不可靠：两次回调实测 3ms 内跑完，那时帧还没合成 |
+| 给主壳 `DWMWA_TRANSITIONS_FORCEDISABLED` | 无效：旧表面 blit 不属于过渡动画 |
+| 把窗口停到屏幕外，首帧后落位 | **有效但慢**：屏外渲染被系统节流，`ContentRendered` 要 150ms |
+
+最终方案：**呼出瞬间用空窗口区域把窗口「裁没」**。
+
+- `ParkRegion(hwnd)`：`CreateRectRgn(0,0,0,0)` + `SetWindowRgn(hwnd, rgn, true)` —— 窗口仍在屏内
+  （WPF 照常按帧渲染，不触发节流），但一个像素都不画。
+- 80ms 后 `UnparkRegion()`（`SetWindowRgn(hwnd, IntPtr.Zero, true)`）恢复区域，再走原有的淡入。
+  80ms 是按「WPF 首帧上屏 ≈ 40~60ms」留的余量，实测设置窗关闭后呼出稳定 87~101ms 放出窗口，
+  且**再没出现过旧画面**（连测 6 次全绿）。
+- 只有 `_hasHiddenOnce`（壳被真正隐藏过）时才遮：首次显示 DWM 里没有旧表面，白付 80ms 没意义。
+- `CompleteHide` 里也调一次 `UnparkRegion()`，兜住「80ms 内就被收起」的情况。
+
+### ② 失焦收起不再抢回呼出前的前台
+
+`_window.Deactivated` 原本走 `HideSummon()`（= `restoreFocus: true`），于是「用户点了别的窗口」也会
+触发 `Foreground.Restore(呼出前的窗口)` —— 用户刚点的窗口被压到后面，表现为几个窗口来回跳。
+
+改成 `HideSummon(restoreFocus: false)`：失焦意味着那个窗口就是用户要的焦点。
+Esc 收起仍然 `restoreFocus: true`（用户主动结束时回到原窗口是期望行为），已验证两条路径各自正确：
+
+```
+失焦收起：summon hide elapsed=92ms    （日志里没有 foreground restore）→ 前台停在用户点的窗口
+Esc 收起：foreground restore target=0x7E0894 restored=True          → 前台回到记事本
+```
+
+### 回归
+
+- 主搜索高度：`git` 313.5 / `git gui` 261.5 / `g` 629.5 DIP；剪贴板 6 条 469.5 DIP —— 与 dev14 一致。
+- cron 工具 → Esc：1120 → 929 → 781 → 645 → 483 → 382 → 315 → 269 → 248 → 242（px，8ms 采样）单调收缩。
+- 剪贴板 → Esc：939 → 直接隐藏，无中间停靠。
+- `--selftest` 153 全过（Debug / Release），EXIT=0。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev15-win64.zip`（单 exe，`2.6.0-dev15`），**工作区未提交、未打 tag**。
+- dev14 作废（未发布、未打 tag）。
+
+## 相关文件与结论
+
+- `docs/research-tools3000.md`（2026-12-07）：Tools3000（同类竞品，C++20/Rust/WebView2）参考调研，
+  动效 + 工具功能两块的借鉴分级。核心结论：**它的搜索窗是固定视口（760×520，可拖拽+记忆），窗口高度不跟内容**
+  ——八轮返工全在「窗口怎么跟内容」，它干脆不跟；另查出一条待真机确认的 IME/Esc 风险
+  （`SummonWindowBase.OnPreviewKeyDown` 无 `Key.ImeProcessed` 分支）。
+- `Interface Continuity Animation Spec.md`（仓库根，**未入库**）：外部方法论素材，结论已摘录；是否纳入版本库待用户决定。
+- `Themes/Theme.xaml` / `Theme.Lite.xaml`：动效令牌的唯一入口，新增令牌必须两形态同批登记。
+- `App.xaml.cs`：呼出/收起补间、工具尺寸补间、`GoTo` 内容切换（条目 5 与条目 1 的落点）。
+- `Views/ActionPanel.xaml(.cs)`、`Views/SummonView.xaml(.cs)`、`Views/FavoriteWindow.xaml`、`Windows/SettingsWindow.xaml(.cs)`：条目 2/3/4/6/7/8/9 的落点。
+- `Core/MotionFx.cs`：令牌读取与全部动效原语（`Fade` / `FadeThen` / `SlideXY`（自帧驱动）/ `RowFade` 附加行为 / Reduce Motion 判定）——后续条目一律调这里，不许在视图里裸写 `DoubleAnimation`。
+- `Themes/Controls.xaml`：条目 3 最终没有改这里（列表行模板分散在三个视图，覆盖层直接写在各自 `ListBoxItem` 模板里更省）。
+
+## 阻塞与待确认
+
+- **dev15 等真机验收**，重点：
+  ① **设置窗关闭后再呼出，不闪旧画面**（输 `settings` 回车 → 关掉设置窗 → 热键呼出）：
+     呼出时直接是空输入框，不再先闪一下「上次的搜索词 + 选中行」；呼出到淡入开始约 80ms，
+     肉眼应只觉得「微顿一下」，不应觉得变慢；
+  ② **失焦不抢焦点**：呼出后点另一个窗口（如 WorkBuddy），焦点应停在那个窗口，
+     资源管理器 / 之前的窗口**不再被拉回前台**；
+  ③ **Esc 收起仍然回到原窗口**（与 ② 相反，这条不能一起改坏）；
+  ④ 设置窗打开不闪（三条入口：`settings` 回车 / `workflow` 管理入口 / 托盘菜单）；
+  ⑤ Esc 退出不闪（剪贴板 / 各工具）＋ 列表最后一项完整 ＋ 快速连打高度不弹跳；
+  ⑥ 日志（`logs/pytools-*.log`）里**不应出现** `summon height mismatch` / `after-hide action failed`。
+- **亨利五笔边界已关闭**（2026-12-07 用户更新输入法，编码期间维持 `ITfComposition`）：
+  预输入不响应由 composition 通道接管，PyTools 侧没有任何针对性适配代码。
+- dev8 的三条（剪贴板列表显示、直接进工具的锚定、ESC 退出不闪）随 dev15 一起复核。
+- 已确认通过（2026-12-07 真机）：`fav␣` 进组横移平滑、退组无异常、动作面板（独立 Popup）无异常、
+  Esc 退出闪烁已消失。
+- 位置记忆里的 `windowBounds.height` 会被探针跑动改写（本机开发态已还原成 261.5）；真机验收时若觉得
+  呼出高度不对，这是既有行为，不是本次改动引入。
+- 工具窗 cron 放大的补间（`Motion.ToolResizeMs` 220ms）与 `fav␣` 进组横移（48 DIP / `Motion.ListMs`）
+  保持不动，仍在等手感确认。
+
+## 第十六轮：资源管理器快搜窗补动效（2026-12-07，dev16）
+
+**用户反馈**：「之前做的资源管理器 `/` 键快速过滤文件的工具，试了一下好像完全没有动效」，选定**完整对齐主搜索**。
+
+### 现状（为什么完全没有）
+
+`FolderSearchWindow` / `FolderSearchView` 是 11-30 那轮独立做的，一处 `MotionFx` 都没接：
+
+| 环节 | 主呼出窗 | 快搜窗 |
+|---|---|---|
+| 呼出 | `Motion.SummonMs` 130ms 淡入 | `Opacity = 1; Show()` 硬出现 |
+| 收起 | `Motion.HideMs` 100ms 淡出 | `Hide()` 硬消失 |
+| 列表出现/收起 | 高度补间 + 变矮直切 | `Visibility` 硬切，窗口高度一次跳完（最多 400+ DIP） |
+| 悬停 | `HoverSlider` 滑移块 90ms | WPF Trigger 换底色，硬切 |
+| 选中 | `PART_SelFx` 淡入 130ms | 同上 |
+
+### 方案
+
+1. **呼出淡入**：`ShowForDirectory` 仅在 `!IsVisible` 时做。`Opacity = 0` → `Show()` → `MotionFx.Fade(this, 1, Motion.SummonMs)`。
+   已显示（换目录刷新）**不重播**。
+2. **收起淡出**：`Hide()` 改为 100ms 淡出后真正隐藏；`_hiding` 标志保证 watchdog / Deactivated / Esc 重复调用幂等。
+   回车打开条目走 **instant**（立即隐藏再导航，不能让人等 100ms）。
+   附带收益：隐藏时最后落成 `Opacity=0`，DWM 缓存的是透明帧，第二次呼出本来可能闪旧内容的隐患一起没了。
+3. **列表向上生长**：`Row1` 外层新增 `PART_Body`（`Border` + `ClipToBounds`），内部按自然高排布，动画只改 `PART_Body.Height`；
+   窗口是 `SizeToContent=Height` + 底边锚定，`SizeChanged → AnchorToBottom` 每帧把 Top 顶上去 = 向上生长。
+   - 驱动用 **自帧推进**（`Stopwatch` + `CompositionTarget.Rendering` + 15ms 定时器兜底），不用 `DoubleAnimation`
+     —— 每帧窗口重合成会饿死动画时钟（dev6 真根因）。
+   - 变长补间（`Motion.ListMs` 200 / 过滤变化 `Motion.FilterMs` 160），**变矮直切**（与主搜索同口径）。
+   - **首次显示直切**：Show 前 `ActualWidth` 为 0，量不出正确自然高；用户此刻看的是窗口淡入，列表本来也是空的。
+   - 列表区补间期间 `PART_ListArea` 保持自然高，不压扁 ListBox（否则星号行挤扁、滚动条闪）。
+4. **悬停滑移**：接 `HoverSlider.Attach(PART_List, HoverBlock)`，行模板底框改名 `Bd`（`HoverSlider.RectOf` 按名取），
+   行加 `MotionFx.RowFade` + `MotionFx.SuppressHoverRow`，模板内加 `PART_HoverFx` / `PART_SelFx` 两层。
+5. **令牌**：全部走 `Motion.*`（Lite 全 0 = 直切）；位移类走 `MoveMs`（Reduce Motion 归零）。
+
+### 验收点
+
+- 按 `/` 呼出：窗口淡入，不是硬出现；
+- 开始打字 → 列表从输入框下方长出来，不是「啪」一下顶出 400 DIP；
+- 继续打字：变长平滑、变短直切，不弹跳；
+- 清空输入 → 列表收回，窗口回到只有输入框；
+- 鼠标在行间移动：高亮块滑过去，不闪；
+- Esc：淡出后消失；回车：立即消失并跳转；
+- 简洁模式（Lite 令牌 0）/ 系统关闭动画：全部直切，功能不受影响。
+
+### 自验实测（2026-12-07，Debug + Release 各一轮）
+
+窗口高度用 `GetWindowRect` 逐 8ms 采样（`--debug --folder-search=C:\Windows\System32`，键入 `m`/`s`）。
+
+| 场景 | 曲线（物理像素 @200%） | 结论 |
+|---|---|---|
+| 折叠 → 9 行（`ms`） | 319 → 321 → 335 → 365 → 438 → 545 → 723 → 894 → 1006 → 1070 → 1101，约 230ms | 补间生效，`ListMs` 200 + 帧对齐 |
+| 退格两次 → 空查询 | 1101 → 952 → 932 → 537 → 388 → 321 → 319，约 176ms | `CollapseMs` 140 + 后台过滤队列 |
+| 窗口底边 | 折叠 / 展开两种状态 `bottom` 恒为 1768 | 底边锚定成立（向上生长） |
+| `--reduce-motion` | 319 → 1101 单帧 | 位移类令牌归零 = 直切 |
+
+- 视觉：9 行结果 + 选中行 + Footer 完整无裁切；悬停第 4 行出现灰色圆角滑移块（`Bg.ItemHover`），
+  与主列表一致；选中蓝与悬停块共存正常。
+- `fs body expand/collapse` 日志核对：`from=0.0 target=390.2 ms=200` / `collapse from=390.2 ms=140`，
+  过滤等高时走直切（`target <= from`）。
+- `--selftest` 153 全过（Debug / Release）。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev16-win64.zip`（单 exe，`2.6.0-dev16`），**工作区未提交、未打 tag**。
+
+---
+
+## 第十七轮真机验收反馈与修复（2.6.0-dev17）
+
+用户反馈两条，同一处：
+
+> 1. 「/ 界面本身就在右下角，然后列表的弹出方向还是向下，感觉就是先向下扩展再弹上去正确的位置，非常难看，
+>    而且删除到空白也是先向上收缩在弹到右下角正确的位置」
+> 2. 「/ 工具我们的 UI 是不是做反了，应该是列表在搜索框上面，目录地址在搜索框下面，帮助在列表最顶上
+>    这种跟主搜索反向的 UI 才对吧」
+
+### 根因一：底边锚定被拆成两次 SetWindowPos
+
+快搜窗用 `SizeToContent=Height` + `SizeChanged → AnchorToBottom()` 事后纠 Top。每帧 `PART_Body.Height`
+初值都会让 WPF 先把窗口**向下撑**（Top 不变、Height 增），下一拍 `SizeChanged` 才把 Top 抬上去 ——
+屏幕上看到的就是「先向下长、再弹上去」。收起同理反向。
+
+**修法：窗口几何自己接管，一枪 `SetWindowPos` 同时改「顶边 + 高度」。**
+
+- `ShowForDirectory` 首次显示后 `CaptureChromeHeight()`：`UpdateLayout()` → `ActualHeight` 得到
+  「除结果区之外的窗口高」`_chromeDip`，随即 `SizeToContent = Manual`、`Height = _chromeDip`。
+- 视图每帧写 `PART_Body.Height` 并抛 `BodyHeightChanged(h, force)`；窗口 `ApplyBodyHeight` 用
+  `GetWindowRect` 读当前 left/width，算 `y = 底边物理坐标 − 新高度`，一次
+  `SetWindowPos(...)` 落地。底边物理坐标与 DPI 比值首帧钉住，之后恒定。
+- 节流 10ms（`SetWindowPos` 会强制整窗重合成 → 又触发 `Rendering` → 自激，主搜索同款结论）；
+  补间落定的终值 `force=true` 不节流。
+- 视图不再把 `PART_Body.Height` 交回 `NaN`（交回 Auto 只影响内容，窗口高度不会自己跟）。
+- `Load()` 换目录时直切收起（`SetListVisible(false, true)`），否则换目录会和窗口收窄不同步。
+
+### 根因二：布局方向反了
+
+窗口贴屏幕右下角、底边锚定，输入框却在**顶部**随窗口一起上移 —— 打字时视线要追着跑。
+改成镜像主搜索：`提示条 → 列表 → 搜索框 → 目录路径`，搜索框钉在底部不动。
+
+- XAML 行序：`PART_Body`（`PART_Footer` 在上、`PART_ListArea` 在下）在 Row 0，`PART_Header` 在 Row 1。
+- `PART_Header` 内：`PART_Input` 在上、`PART_DirLabel` 在下（`Margin="0,4,0,0"`）。
+- 圆角随位置翻面：`PART_Header` 展开时 `(0,0,r,r)` + 顶边 1px 分隔线，收起时四角全圆；
+  `PART_Footer` 固定 `(r,r,0,0)`。
+- `PART_Body` 内是 `Auto` 行、顶部对齐：补间期先露提示条与前几行，新行从搜索框上方冒出。
+
+### 自验实测（2026-12-07，Debug / Release）
+
+`GetWindowRect` 每 8ms 采样（`--debug --folder-search=C:/Users/richard/Develop`，键入 `p`）。
+
+| 场景 | 曲线（物理像素 @200%） | 结论 |
+|---|---|---|
+| 折叠 → 9 行 | top 1450 → 1446 → 1420 → 1371 → 1277 → 1121 → 928 → 722 → 669（约 255ms），`bottom` 恒 1768 | 只有顶边上移，无「先下后上」 |
+| 退格 → 空查询 | top 669 → 674 → 810 → 1249 → 1424 → 1450（约 154ms），`bottom` 恒 1768 | 底边不动，单调收回 |
+| 零结果(`pytz`, 473) → 退格(`pyt`, 635) | top 1295 → 1293 → 1273 → 1243 → 1197 → 1162 → 1143 → 1135 → 1133，`bottom` 恒 1768 | 过滤变长也走同一补间 |
+| `--reduce-motion` | 318 → 1099 单帧 / 1099 → 318 单帧 | 直切，底边不变 |
+
+- 视觉：提示条在最顶、9 行结果中间、输入框在下、目录路径最底；深色与浅色主题各截一张，圆角与分隔线正常。
+- `--selftest` 153 全过（Debug / Release）。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev17-win64.zip`（单 exe，`2.6.0-dev17`），**工作区未提交、未打 tag**。
+  dev16 作废（同属「快搜窗动效」这一处返工，未发布）。
+
+---
+
+## 第十八轮真机验收反馈与修复（2.6.0-dev18）
+
+用户三条反馈，同一处：
+
+> 「有时候列表项显示不全（截图 1 里只剩一条被压扁的选中条）。有时候又给超级大的空白（截图 2 里
+> 1 条结果却空了六行）。而且输入框会根据列表的变化上下弹跳，输入框需要固定住不要弹跳。」
+
+### 根因：结果区高度是「量」出来的，而虚拟化列表量不准
+
+`MeasureBodyHeight()` 原来把 `PART_Body.Height` 临时放开成 `Auto`，再 `Measure(new Size(w, ∞))`
+取 `DesiredSize`。列表开了虚拟化（`VirtualizingStackPanel` + `Recycling`），**无限高约束下它只按
+「当前已实现的那一段」报 DesiredSize** —— 上一轮有几行、这一轮就还报几行，和 `Items.Count` 无关。
+
+dev17 实测（`GetWindowRect` 每 8ms，Debug，同一目录）：
+
+| 操作 | dev17 窗口高（物理） | 应有的值 |
+|---|---|---|
+| 敲 `p`（5 条） | 803 | 799 |
+| 再敲 `y` → `py`（1 条） | **803（完全不缩）** | 479 |
+| 退格回 `p`（5 条） | **483（缩到 3 行）** | 799 |
+| 清空 | 318 | 318 |
+| 再敲 `p`（5 条） | **403（只给 1 行）** | 799 |
+
+同一份查询两次进窗高度不同 → 用户看到的就是「有时显示不全、有时一片空白」。
+
+### 修法一：高度改成算出来的（确定性）
+
+行数和行高都是确定的，不依赖布局：
+
+```
+结果区高 = 提示条高 + min(条数 × 行高 + 列表内边距, 列表上限)
+0 结果   = 提示条高 + 空提示高
+行高     = 36（DataTemplate 里的 Grid Height）+ Layout.ItemMargin 的上下和（8,2,8,2 → 4）
+```
+
+- `RowBaseHeight = 36` 是常量，**与 XAML 的 `<Grid Height="36">` 必须同步改**。
+- 列表内边距、`MaxHeight` 都从控件读（`PART_List.Padding` / `PART_List.MaxHeight`），不写死。
+- 只有「提示条 / 空提示」两个从不虚拟化的元素才去 `Measure`，各量一次即缓存（`Metric`）。
+
+### 修法二：头部高度必须恒定（输入框弹跳的第二条来源）
+
+`PART_Header` 的 1px 顶分隔线只在列表展开时出现 —— 直接切 `BorderThickness` 会让展开时的头部
+凭空高 1 DIP；而窗口高是按折叠态固定死的，钉在窗口最底的输入框就随每次展开/收起挪 1 DIP。
+改成**用上内边距把它抵掉**（`Padding 14,10` ↔ `14,9`），两种形态头部高度完全相等。
+
+### 修法三：底边锚点必须等几何真正落到 HWND 之后再钉
+
+`ShowForDirectory` 原来在 `Show()` 之前就 `View.Load()`，而 `Load` 里的直切收起会触发
+`ApplyBodyHeight` → 读 `GetWindowRect` 钉底 —— 此刻 WPF 还没把新的 `Left/Top` 落到窗口，
+读回来的是**上一屏**的矩形，副屏呼出会把底边钉错。
+
+改为：设目标几何 → `_anchorValid = false` → `View.Load()`（不碰几何）→ `Show()` →
+`UpdateLayout()` → 重新钉底。落定时（`force`）再把托管层 `Height`/`Top` 对齐到物理几何，
+避免 WPF 某次重新应用「折叠态的逻辑高度」把窗口拉回去。
+
+### 自验实测（2026-12-08，Debug / Release 各一轮）
+
+| 操作 | 第 1 次 | 第 2 次 | 底边 |
+|---|---|---|---|
+| 敲 `p`（5 条） | 799 | 799 | 恒 1768 |
+| → `py`（1 条） | 479 | 479 | 恒 1768 |
+| 退格回 `p` | 799 | 799 | 恒 1768 |
+| 清空 | 318 | 318 | 恒 1768 |
+
+- 日志自洽：`chrome=159.2 maxBody=708.8`；`count=5 footer=30.2 list=210.0 total=240.2`；
+  `count=1 list=50.0 total=80.2`；`159.2 + 240.2 = 399.4 DIP = 798.8 物理 ≈ 799`。
+- 三态截图：5 行完整无裁切、1 行无多余空白、折叠态四角圆无横线；输入框到窗口底边距离
+  在 5 行态与 1 行态完全一致（81 / 80 像素）= 输入框不动。
+- `--reduce-motion`：单帧直切（318 ↔ 799），底边不变。
+- `--selftest` 153 全过（Debug / Release）。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev18-win64.zip`（单 exe，`2.6.0-dev18`），**工作区未提交、未打 tag**。
+  dev17 作废（同属「快搜窗列表高度」这一处返工，未发布）。
+
+---
+
+## 第十九轮真机验收反馈与修复（2.6.0-dev19）
+
+用户两条反馈，同一个根因：
+
+> 「输入框还是会弹跳啊，而且每次输入后结果变化输入框都会跟着闪烁」
+
+### 根因：内容高度跑在窗口高度前面（窗口层的节流没有被视图感知）
+
+dev18 的顺序是「先写 `PART_Body.Height`，再让窗口决定要不要改几何」。窗口侧有 10ms 节流
+（`SetWindowPos` 会强制整窗重新合成，不节流会自激），**被节流丢掉的那一帧，内容已经变大、窗口还停在旧高**
+—— 窗口客户区比内容矮，最后一行（头部 = 输入框 + 目录）被挤出窗口下边缘，下一帧又被拉回来。
+屏幕上就是「输入框随结果变化闪一下 / 跳一下」。
+
+`fs header offset`（头部底边相对根 Border 底边的偏移，0/−1 = 钉住）实测：
+
+| 时刻 | body | win | offset |
+|---|---|---|---|
+| 补间第 3 帧 | 125.5 | 284.5 | **−0.8** |
+| 同帧第二次 apply | 133.5 | **284.5（没跟）** | **+7.3 ← 被挤出窗口 7 DIP** |
+| 下一帧 | 316.5 | 469.5 | −0.9 |
+
+每帧两次 apply 来自 `MotionFx.Drive` 同时挂在 `CompositionTarget.Rendering` 与 16ms `DispatcherTimer` 上，
+节流只放行其中一次。
+
+### 修法一：把「改窗口几何」变成闸门（内容永远不跑在前面）
+
+`FolderSearchView.BodyHeightChanged`（`Action`）改成 `BodyHeightRequest`（`Func<double,bool,bool>`）：
+窗口返回 false = 这一帧没落地，**视图直接放弃写高度**。顺序也反过来 —— 先请求几何、成功后才写 `PART_Body.Height`。
+归零（收起）无条件落地：窗口只会变矮，不存在挤出边界的风险，而且重新呼出时窗口停在折叠态、必须清干净。
+
+### 修法二：节流判据用 `Stopwatch`，不用 `Environment.TickCount`
+
+`TickCount` 分辨率 15.6ms，判 `< 10` 实际等于「同一 tick 内才拒绝」，几何退化成每 16~32ms 才落一次
+（实测 200ms 展开只发 5 帧）。换精确毫秒后同样 200ms 发 7~9 帧。
+
+### 修法三：补间被顶掉后仍有一帧排队回调
+
+`MotionFx.StopDrive` 只是退订事件，已进 Dispatcher 队列的那一拍照样会执行并写值 →
+新补间已跑到更远处时把旧值写回去（实测 `cy=1097 → 1059 → 1099` 的回退帧）。
+`StepDrive` 入口加活体检查（不是 `DriveJobs[host]` 里那个就丢弃）。
+
+### 修法四：内容贴底 + 补间期撤投影
+
+- 根 Grid 加 `VerticalAlignment="Bottom"`：万一某一帧窗口比内容高，多余空间留在**顶上**被裁掉，
+  而不是把钉在底部的输入框推出去（最后一道保险，正常情况不产生任何视觉差异）。
+- 补间期间 `RootBorder.Effect = null`，落定恢复：`DropShadowEffect` 会随尺寸逐帧重新光栅化整块阴影，
+  实测单次 `SetWindowPos` 从 ~2ms 涨到 15~65ms，补间会「一跳一跳」。与主搜索「缩放期撤投影」同一口径。
+
+### 自验实测（2026-12-08，Debug / Release 各一轮）
+
+`GetWindowRect` 每 8ms 采样（`--debug --probe --folder-search=C:/Users/richard/Develop`，键入 `p` → `y` → 退格 ×2）：
+
+| 场景 | 曲线（物理像素 @200%） | 底边 |
+|---|---|---|
+| 折叠 → 19 条截断 9 行 | 159 → 163 → 181 → 265 → 487 → 544 → 550（约 200ms） | 恒 1768 |
+| → `py`（3 条） | 顶边下移，高度 320 | 恒 1768 |
+| 退格回 `p` | 320 → 328 → 386 → 506 → 530 → 550 | 恒 1768 |
+| 清空 | 单帧回 159 | 恒 1768 |
+| `--reduce-motion` | 159 ↔ 550 ↔ 320 ↔ 550 单帧直切 | 恒 1768 |
+
+- **`fs header offset` 全程恒为 −1.0**（= 根 Border 下边框厚度，即内容正好贴住 Border 内边），
+  打字、展开、收缩、清空全程没有一次超过 0.3 DIP 的跳动 ⇒ 输入框真正做到零位移。
+- 三态截图（展开 9 行 / 折叠 / 零结果）：提示条最上、列表居中、输入框在其下、目录路径最底；圆角与分隔线正常，
+  无裁切、无多余空白。
+- `--selftest` 153 全过（Debug / Release）。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev19-win64.zip`（单 exe，`2.6.0-dev19`），**工作区未提交、未打 tag**。
+  dev18 作废（同属「快搜窗输入框弹跳 / 闪烁」这一处返工，未发布）。
+
+---
+
+## 第二十轮真机验收反馈与修复（2.6.0-dev20）
+
+用户反馈一条：
+
+> 「结果变化过程中整个窗口都在闪烁」
+
+### 根因：窗口高度逐帧跟着内容改，而分层窗口每次 resize 都要整块重建
+
+`AllowsTransparency=True` 的窗口每次 `SetWindowPos` 改尺寸，WPF 都要重建整块 redirection surface
+并重新光栅化全部视觉，实测单次 **15~50ms**。dev19 让窗口逐帧跟随 `PART_Body.Height`，
+等于 200ms 的补间里连开 7~9 次「旧表面裁剪 → 新表面」的合成，屏幕上就是整窗闪烁。
+
+`--reduce-motion`（完全不补间、单帧直切）同样复现 → **与动效无关，是结构问题**。
+
+逐帧采样（`GetWindowRect` + 区域亮度/差分，每 30~50ms 一帧）关键证据：
+
+| 场景 | dev19 | dev20 |
+|---|---|---|
+| 首次展开 帧间差异峰值 | **47.8% / 24.6%**（整窗） | 14.0%（局部行） |
+| 变矮（`p`→`py`） | **42.3%** | 10.3% |
+| 变高（退格回 `p`） | **24.6%** | 2.2% |
+| 清空 | — | 单帧、0 差异 |
+
+### 修法
+
+1. **任何一帧都满足「窗口高 ≤ 内容高」**：内容先动、窗口后跟。
+   - 变高 → 先写内容并 `UpdateLayout()`，再改窗口（多出来的行暂时被窗口裁掉，随后窗口长上来露出来）；
+   - 变矮 → 先改窗口（多出来的内容被缩小后的窗口裁掉），窗口没落地那一帧**内容也不许缩**。
+   这样多出来的区域永远不会是「透明」的 —— 窗口比内容高时露的是桌面，那才是大片闪。
+2. **同一尺寸不重复下发**：补间里同一个 `cy` 会被连发 3~4 次（Rendering 帧回调 + 16ms 定时器兜底 +
+   落定 force），每次都是一次 15~50ms 的整窗重合成。加 `_lastCy/_lastY/_lastX` 缓存直接跳过。
+3. **清空查询的收缩不再补间**：`Motion.CollapseMs` 140ms 的收缩每帧都在 resize，等于连缩四五次；
+   改成直切（窗口一次收到折叠态 + 内容同步归零）。
+4. **停用「补间期撤投影」**：实测撤不撤 `SetWindowPos` 都是 15~50ms（本来就要重建 surface），
+   撤阴影没有收益，却多两次整窗重绘（撤一次、恢复一次），反而更闪。方法保留为空实现并写明原因。
+
+### 尝试过但不采用
+
+- **窗口一次撑到目标高 + 内容补间**（每次变化只 resize 一次）：实测帧差升到 **53.8% / 65.0%** ——
+  窗口先到位、内容后到，中间那块是空底色，正是用户上一版骂过的「超级大空白」。放弃。
+
+### 自验实测（2026-12-08，Debug / Release 各一轮）
+
+- 展开曲线（物理像素 @200%）：`318 → 320 → 326 → 356 → 440 → 457 → 473 → 527 → 800 → 973 → 1088 → 1099`，
+  逐帧单调，底边恒定 1768。
+- 追加 `y`（19 条 → 3 条）：`1099 → 639` 单帧收，随后内容换新（峰值 10.3%）。
+- 退格回 `p`：`639 → … → 1099`，峰值 2.2%。
+- 清空：`1099 → 318` 单帧，差异 0。
+- 三态截图（9 行 / 折叠 / 零结果）：提示条最上、列表居中、输入框与目录在底，无裁切无多余空白。
+- `--selftest` 153 全过（Debug / Release）。
+
+### 遗留（已知系统行为，未处理）
+
+窗口「变大」的瞬间，新出现的区域在 WPF 提交下一帧之前是未绘制的（16~35ms）。分层窗口无法避免 ——
+不透明窗口会由系统用背景色填新区域，但 `AllowsTransparency=False` 在 Win10 上就没有圆角了。
+彻底消除需要改成「窗口尺寸固定 + `SetWindowRgn` 裁可见区域」，属于结构性改造，等用户确认是否还需要。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev20-win64.zip`（单 exe，`2.6.0-dev20`），**工作区未提交、未打 tag**。
+  dev19 作废（同属「快搜窗结果变化闪烁」这一处返工，未发布）。
+
+---
+
+## 第二十一轮真机验收反馈与修复（2.6.0-dev21）
+
+用户反馈一条：
+
+> 「感觉不到闪烁，但是列表高度变化的时候还是会感觉到输入框在上下移动」
+
+### 先证伪「几何在跑」：几何是对的
+
+逐帧采样（`GetWindowRect` 每 8ms，`--probe --debug --folder-search`，键入 `s`/`y`/`e` 再退格清空）：
+
+- 窗口底边全程 **884~885**（±1 物理像素的取整抖动），左侧恒定 712；
+- `fs header offset` 只在首行落过一次 **−1.0**（= 根 Border 下边框），之后**一次都没再变**；
+- 窗口高度完全跟随 `chrome + body`：`318 → 1099`、`1099 → 879 → 473` 都对得上。
+
+⇒ 输入框相对窗口、相对屏幕都没有位移。**动的是渲染，不是几何。**
+
+### 根因：分层窗口 resize 的「表面已换、内容未画」窗口期
+
+dev20 让窗口逐帧跟随结果区高度，每次 `SetWindowPos` 实测 **15~55ms**（日志里一串
+`fs geo cy=… slow=15..55ms`）。这段时间里 HWND 已经按新尺寸重排，但画面上还是按旧尺寸光栅化
+的那块表面；底边锚定的内容于是在窗口里「滑一下再归位」。一个 160ms 的补间有七八次这种窗口期，
+肉眼就是输入框在上下移动（不闪，因为在滑）。
+
+量化证据（同一探针，拍窗口底部 200 物理像素那条「输入框 + 目录」，逐帧与稳定后的终帧求平均绝对差）：
+
+| 场景 | dev20 | dev21 |
+|---|---|---|
+| 首次展开（键入 `s`，含一次文字变化） | 峰值 **118.2** / 均值 20.8 | 峰值 **1.04**（就是文字变了）/ 均值 0.34 |
+| 键入 `y`（纯高度变化） | 0.08 / 0.05 | 0.08 / 0.05 |
+| 键入 `e`（高度收缩） | 峰值 **85.1** / 均值 12.2 | 0.08 / 0.06 |
+
+同一次探针里 dev20 的窗口高度逐帧在变（`cy=318 → 1099 → 879 → 479`），dev21 **全程 1099 不变**。
+
+### 修法：呼出时一次定死窗口尺寸，过滤期间只改内容
+
+1. **窗口高度 = 头部 + 结果区上限**，在 `ShowForDirectory` 里一次算好（`ApplyWindowSize`）。
+   之后过滤、增删条目、清空全都不碰窗口几何 —— 没有 resize 就没有那个窗口期，
+   连带的 15~55ms UI 线程阻塞也一并消失（补间真正跑满 60fps）。
+2. **内容比窗口矮时，多出来的是顶部透明区**：根 `Border` 改成 `VerticalAlignment="Bottom"`，
+   只画自己那块；窗口本身 `Background=Transparent`，露出来的是桌面。
+   少写一个 `Height` 就会变回「一大片不透明空白」（dev20 之前的形态）。
+3. **视图侧只剩「写 `PART_Body.Height`」**：`BodyHeightRequest` 闸门、方向分流、节流、去重、
+   一枪 `SetWindowPos`、`_physAnchorBottom/_physScale/_lastCy…` 全部删除（净减 80 余行）。
+   新增 `BodyCeiling`（提示条 + 列表上限）供窗口定尺寸。
+4. 透明区点击穿透：分层窗口 alpha=0 的像素本来就不吃鼠标，点上去还是打到资源管理器 →
+   本窗失焦 → 正常收起，与「窗口只有内容那么大」时的手感一致。
+
+### 自验实测（2026-12-08，Debug / Release 各一轮）
+
+- 窗口 rect 全程 `(1424, 669, 2704, 1768)`，`cy=1099` **一次不变**（折叠 / 9 行 / 收缩 / 清空皆然）。
+- 真实屏幕截图（`ImageGrab`，不是 `PrintWindow`）：折叠态面板贴在工作区右下、上方是桌面本身
+  （能看见背后的窗口），没有不透明空白带；展开态提示条最上、列表居中、输入框与目录在底。
+  圆角四角正确（折叠四角圆、展开只圆下两角）。
+- `fs header offset` 恒 −1.0；`--selftest` 153 全过（Debug / Release）。
+- 探针脚本注意：`GetWindowRect` 在未声明 DPI 感知的 python 里拿到的是虚拟化值（窗口 1280×1099
+  会被报成 640×550、截图只剩左上角一块）→ 脚本开头必须 `SetProcessDpiAwareness(2)`。
+
+### 产物
+
+- `dist/PyTools-2.6.0-dev21-win64.zip`（单 exe，`2.6.0-dev21`），**工作区未提交、未打 tag**。
+  dev20 作废（同属「快搜窗结果变化闪烁 / 输入框移动」这一处返工，未发布）。
+
+
+---
+
+# 第二十二轮：快搜窗「再呼出时闪一下上一轮列表」
+
+用户反馈（2026-12-08）：
+
+> 当我在列表有结果的时候切换到其他焦点，再切回来，使用"/"打开时还是会有上一轮的列表残留闪一下消失。
+
+## 病因分析（两条，都在「窗口隐藏再显示」这条链上）
+
+1. **DWM 缓存表面**：`Hide()` 之后 DWM 保留隐藏前那张合成表面。下次 `Show()` 到 WPF 提交首帧之间
+   （几十毫秒）屏幕上就是它 —— 上一轮的查询词 + 结果列表。主搜索壳第十五轮踩过同一个坑并用
+   `SetWindowRgn` 裁空解决；**快搜窗从没做过这套**。
+2. **旧条目一直挂在可视树上**：收起只是 `PART_Body.Height = 0` + `Collapsed`，
+   `_shown`（`PART_List.ItemsSource`）从头到尾没被清过。换个目录 / 重新呼出时若 body 因任何原因
+   短暂可见（布局重算、补间第一帧），旧列表就会露出来。
+
+顺带把呼出起点从 `Opacity = 0` 改成 `0.01`：WPF 在 `0` 时会**跳过整帧提交**，
+窗口内容停在旧表面不动，这正是「旧缓存一直亮着」的机制前提（主搜索壳第十五轮实证）。
+
+## 改法
+
+| 位置 | 改动 |
+|---|---|
+| `FolderSearchWindow.ShowForDirectory` | 隐藏过的窗口（`_hadHidden`）在 `Show()` **之前** `ParkRegion()` 把区域裁空；`Opacity = 0.01` |
+| `FolderSearchWindow.FadeInAfterReveal` | 遮挡态下等 `RevealDelayMs = 80ms` 再 `UnparkRegion()` + 淡入（渲染事件比实际提交早 40~60ms，只能等固定时长） |
+| `FolderSearchWindow.HideAnimated` | 收尾先 `UnparkRegion()` 再 `Hide()`（80ms 内按 Esc 不会把空区域留到下次），并置 `_hadHidden` |
+| `FolderSearchView.Load` | `_shown.Clear()` + `SelectedIndex = -1`：上一轮条目必须真的清掉，不能只折叠 body |
+| `--folder-search` 自验分支 | 加 `--fs-recall`（1.8s 后自动再呼出一次、不带查询）+ `_debugNoSummon`（不再呼出主壳，否则探针截到的是主壳） |
+
+## 探针实测（本机未能复现，如实记录）
+
+- 自建 `BitBlt` + 复用 DIB 的探针（约 16ms/帧），抓「结果区中部」与第一次呼出帧的逐像素差；
+  `GetPixel` 逐点采样太慢（~28ms/点，整轮只能采 1 帧），已弃用。
+- 时序（`IsWindowVisible` 打点）：1.35~1.55s 列表态 → 1.61s 隐藏（diff 16.8）→ 2.11s 再显示（diff 23.9），
+  **第二次呼出后没有出现 diff≈0 的帧**。
+- 又试了最恶劣条件：`--fs-nopark`（跳过遮挡）+ `--reduce-motion`（所有动效令牌 0，`Fade` 直接跳 `Opacity=1`），
+  仍然复现不出。⇒ 本机 DWM 在这条路径上没留下可见旧表面，**无法给出 before/after 硬证据**，
+  修复依据是机制（区域裁空 ⇒ 那段窗口期物理上画不出任何东西）。
+- 视觉确认（`ImageGrab` 全窗区域）：第二次呼出直接是空态折叠面板（占位提示 + 路径），
+  圆角、位置正常，**没有列表残留**。
+- 中途误判过一次「面板变白」：`.log` 里打出 `fs bg header=#FFFFFFFF root=#FFF7F8FA`，
+  实为**浅色主题**的正常外观（此前那几张深色截图是深色主题下的样子），不是渲染缺陷。
+
+## 产物
+
+- `dist/PyTools-2.6.0-dev22-win64.zip`（单 exe，`2.6.0-dev22`），**工作区未提交、未打 tag**。
+  dev21 作废（同一处返工，未发布）。
+
+## 验收结论（2026-12-08）：`/` 快搜窗整条反馈链关闭
+
+用户真机确认「`/` 工具验证通过」⇒ 第十六~二十二轮（dev16→dev22）这一整条「快搜窗动效 / 生长方向 /
+高度测量 / 输入框弹跳 / 整窗闪烁 / 再呼出闪旧列表」的返工全部通过，**dev22 是这条链的定稿**。
+
+八轮里被推翻并已删除的路线（别再走）：
+
+| 路线 | 为什么不行 | 被谁取代 |
+|---|---|---|
+| `SizeToContent` + `SizeChanged → 改 Top` | 两步操作，屏幕上看得到「先向下长再弹上去」 | dev17 一枪 `SetWindowPos` |
+| `Height=Auto + Measure(∞)` 量虚拟化 ListBox | VSP 只按已实现范围报 `DesiredSize`，同查询两次进窗高度不同 | dev18 确定性公式 |
+| 内容先写、窗口后跟（`BodyHeightRequest` 闸门 + 方向分流） | 每帧 resize 15~55ms，画面还是旧表面 → 输入框「滑一下」 | dev21 窗口尺寸一次定死 |
+| 「窗口一次撑到目标高 + 内容在里面补间」 | 中间是空底色，帧差 53.8%/65.0% = 用户骂过的「超级大空白」 | 同上 |
+| 补间期撤 `DropShadowEffect` | 撤不撤都是 15~50ms，却多两次整窗重绘，反而更闪 | 已停用为空实现 |
+
+## 2.6.0 剩余待验项（2026-12-08 全部关闭）
+
+1. ✅ **设置窗三条入口打开不闪** —— 2026-12-08 用户确认「通过」（dev24）。
+2. ✅ **Esc 退出不闪 ＋ 列表最后一项完整 ＋ 快速连打高度不弹跳** —— 2026-12-08 用户确认：退出观感 OK、
+   最后一项完整、快速连打不弹跳（dev25）。
+3. ✅ 日志扫描（2026-12-08）：`%LOCALAPPDATA%\pytools\logs` 6 天全部 `summon height mismatch` = 0、
+   `after-hide action failed` = 0。另记两条历史告警（不在当前构建）：12-07 13 次 `DoubleAnimation NaN`
+   （旧 `StepBounds` 路线）、09:53 6 次 `foreground restore 阻塞 UI 线程 125ms`（dev23 时期）。
+4. ✅ **两项手感**：工具窗 cron 放大 `Motion.ToolResizeMs` 220ms —— 用户 2026-12-08「当前动效没什么问题」，
+   按现状关闭；`fav␣` 进组横移 48 DIP / 200ms —— 用户确认手感 OK。
+5. ⏸ **DPI 100% / 125% / 150%** —— 用户 2026-12-08「DPI 暂时无法测试」，挂起（开发机只有 200%）。
+6. ⏸ **副屏呼出** —— 用户 2026-12-08「当前没有环境」，挂起。
+7. ✅ **旧 config 首次迁移** —— 用户实机目录（v1 沿用至今）`v2.summonOffsetVer=3`、`summonOffsets`
+   与 `windowBounds.x/y` 一致，历次「旧语义作废 → 默认位 → 重新落盘」都正确；自测另覆盖 rc5 旧偏移
+   与 v2 全局偏移两种作废场景。
+
+结论：2.6.0 可交付的功能项全部通过，DPI 与副屏两项无环境挂起（不阻塞发布）。已 squash 提交并出
+`dist/PyTools-2.6.0-win64.zip`；**发布仍须用户说「可以发布」**。
+
+---
+
+# 第二十三轮：设置窗打开时的「白屏帧」
+
+用户反馈（2026-12-08）：`settings`、`workflow`、右键设置三条入口打开设置窗，都有一帧白屏，问能不能去掉。
+
+## 取证（先分清「真白帧」与「抓屏伪影」）
+
+`BitBlt` 到复用 DIB，同一帧里分别拍**窗口内部块**（400×400）与**窗口左侧 260px 处的桌面条带**：
+
+| t | 桌面块均值 | 窗口块均值 | 窗口 std | 判读 |
+|---|---|---|---|---|
+| 522ms | 236.9（正常） | **255.0** | **0.00** | 真白帧 |
+| 556ms | 236.9 | 246.7 | 30.83 | 内容已出 |
+
+窗口块纯白而桌面块正常 ⇒ 不是 DWM 表面重建的空缓冲区（那种情况两者会一起变 255）。
+窗口块只白一帧（33ms 采样下正好抓到一帧），与用户「白屏帧」的描述完全对上。
+
+## 两条无效改法（已实测排除，别再试）
+
+| 改法 | 结果 |
+|---|---|
+| 改 `Window.Background` | 无效：它画的是内容，管不到首帧之前那一帧 |
+| `HwndSource.CompositionTarget.BackgroundColor = 主题底色` | **无效**：改完仍拍到 `255.0 / std 0.00`。⇒ 白块不是 WPF 画的 |
+| 加 `Opacity=0` + `Loaded` 淡入（第十六轮已列为死路） | 未再试，历史结论足够 |
+
+结论：白块是 **DWM 给「还没呈现过内容的窗口」垫的白色表面**（`SettingsWindow` 本身是分层窗口，也一样）。
+
+## 改法：首帧就绪前 cloak
+
+- `SettingsWindow.SourceInitialized`：`DwmSetWindowAttribute(hwnd, DWMWA_CLOAK=13, &1, 4)`；
+- `ContentRendered`：置 0 解除（另有 400ms `DispatcherTimer` 兜底，防 `ContentRendered` 不来把窗口永久藏住）；
+- 同时保留 `ApplyPreFrameBackground()`（把首帧底色对齐主题 `Bg.Window`），主题热切换时重刷 —— 它单独治不了白帧，
+  但解除 cloak 万一早一帧，底色也是对的（深色主题下不会闪浅色）；
+- cloak 期间窗口仍 `WS_VISIBLE`、照常渲染与收消息，`Activate()` 照常生效。
+
+## 验证
+
+| 项 | 结果 |
+|---|---|
+| 浅色主题连开两次 | 背景块 33.3 → 内容 246.7，**中间无 255 帧** |
+| 深色主题 | 34.3 → 59.0（深色内容），**无白帧** |
+| 前台 | cloak 解除后 `GetForegroundWindow` = `PyTools 设置`（本进程） |
+| 代价 | 窗口出现晚 ~40~70ms（原本那段时间在显示白块），观感 = 直接出现 |
+| `--selftest` | 153 全过（Debug / Release） |
+
+## 产物
+
+- `dist/PyTools-2.6.0-dev23-win64.zip`（单 exe，`2.6.0-dev23`），**工作区未提交、未打 tag**。
+- ⚠ `SummonOpaqueWindow`（简洁模式的普通窗口壳）原理相同，**尚未取证也未改**。
+
+---
+
+# 第二十四轮：打开设置窗前的「焦点来回跳」
+
+用户反馈（2026-12-08）：
+
+> 感觉通过主搜索界面打开设置窗口之前会出现焦点频繁切换的情况，会在主搜索、上一个焦点窗口和设置窗口之前跳转，
+> 看到的情况就是主搜索的上一个窗口标题栏的颜色会闪烁。
+
+## 取证：前台窗口时间线（不猜，逐 4ms 采 `GetForegroundWindow`）
+
+`settings` 入口、回车瞬间开始采样 2s，压缩成连续段（`hwnd` 用标题反查）：
+
+| 组 | 段 1 | 段 2 | 段 3 | 切换次数 |
+|---|---|---|---|---|
+| dev23（旧） | 壳 0→33ms | **中间窗口 33→70ms（33ms）** | 设置窗 70ms→ | **2 次** |
+| dev24（新） | 壳 0→34ms | 设置窗 36ms→ | — | **1 次** |
+
+中间那个窗口是本进程的隐藏热键辅助窗（`PyTools.Hotkey`）—— 说明前台在「壳已隐藏、设置窗还没抢到」
+这 20~35ms 里**离开了目标窗口**。真机上接住前台的往往是上一个应用（用户描述的就是它标题栏先变活动色再变回去）。
+
+## 病因
+
+两份入口都是 `HideSummon(false, () => OpenSettings(page), instant: true)` —— **先藏壳、再开窗**。
+
+`Hide()` 一执行，系统立刻把前台交给「下一个窗口」（z 序里的上一个，或本进程的辅助窗）。设置窗随后再
+`Activate()` 抢回来，就是第二次切换。两次切换之间隔 20~35ms，正好够标题栏画一帧活动色。
+
+> 当初之所以写成「先藏后开」，是因为壳是 Topmost 前台，提前 Show 会被随后的隐藏/焦点恢复压到后面
+> （2026-11-27「设置窗跳到底层」）。但那条限制只对「藏壳之后才去抢前台」成立；只要**在壳还持有前台时**
+> 开窗，就不存在抢不回来这回事。
+
+## 改法：先转交前台，再藏壳
+
+| 位置 | 改动 |
+|---|---|
+| `App.OpenSettingsByHandoff(page)` | 新增：壳仍在前台时 `Show()` + `Activate()` 设置窗 → 然后才 `HideSummon(false, instant: true)` |
+| `App._instantHideOnce` | 转交期间把任何收起都升格为直切（壳是被新窗顶掉的，淡出会让后台内容透出来糊在新窗上） |
+| `settings` 入口 | 改调 `OpenSettingsByHandoff(null)` |
+| `workflow` 入口 | 改调 `OpenSettingsByHandoff("workflow")`（同样直达「工作流」页） |
+| `ForceFrontOnce` | 从这条路径改为**按需**：`Activate()` 后核对 `GetForegroundWindow`，只有没抢到才用一拍 Topmost 兜底（常态不翻 z 序） |
+
+## 顺带修掉：cloak 解除早了一帧
+
+复测 dev23 的「白帧」时发现 3 次里有 1 次仍拍到 `255.0 / std 0.00`：`ContentRendered` 只代表排版完成，
+合成表面那一刻可能还是白底。改为等**下一拍** `CompositionTarget.Rendering` 再 `DWMWA_CLOAK=0`
+（400ms 兜底保留）。改后连跑 5 次，**0 次白帧**。
+
+## 验证
+
+| 项 | 结果 |
+|---|---|
+| `settings` 入口焦点时间线 | 壳 → 设置窗，**1 次**切换（连跑 3 次一致） |
+| `workflow` 入口焦点时间线 | 同上 1 次；截图确认直达「工作流」页（左侧导航高亮） |
+| 壳隐藏 | 打开后 `IsWindowVisible(壳)=0`，设置窗 `=1` 且为前台 |
+| 白帧 | 5 次连开，0 次 `mean>252 且 std<1` |
+| 设置窗外观 | 截图正常（导航 + 内容 + 关闭按钮），无白屏、无残影 |
+| `--selftest` | 153 全过（Debug / Release） |
+
+## 产物
+
+- `dist/PyTools-2.6.0-dev24-win64.zip`（单 exe，`2.6.0-dev24`），**工作区未提交、未打 tag**。
+  dev23 作废（同一处返工，未发布）。
+- 遗留不变：`SummonOpaqueWindow`（简洁模式壳）尚未取证；2.6.0 其余待验项见上一节清单。
+
+---
+
+# 第二十五轮：工具退出回主搜索的「闪」
+
+用户反馈（2026-12-08）：
+
+> 通过 tools 命令进入工具列表后再进入工具，退出时会有闪烁，如果直接使用工具命令进入工具 ESC 不闪烁。
+> （追问后确认：工具是「格式化」和「cron」，闪的时刻是「按 Esc 回搜索时」）
+
+## 取证：两条入口逐帧对比，先排除「入口差异」
+
+探针 `CreateDIBSection` + `BitBlt`（~60fps）+ 每帧 `GetWindowRect`，深色主题（与用户 config 一致）、
+200% DPI、窗口 640×261.5 DIP。六个工具 × 两条入口各拍一次「Esc 回搜索」：
+
+| 工具 | tools 入口 maxdiff | 直接命令 maxdiff |
+|---|---|---|
+| clipboard | 0.6 | 0.6 |
+| vsc | 5.3 | 5.4 |
+| format | 10.5 | 10.5 |
+| cron | 6.5 | 5.8 |
+| regex | 11.0 | 12.7 |
+| translate | 1.3 | 1.5 |
+
+**两条入口逐帧一致**，窗口高度轨迹也一致（format 都是 1062→242、cron 都是 1120→242）。⇒ 「只有
+tools 入口闪」在探针里复现不出来；两条入口都走同一条退出路径，差别只在**进入**那一刻（tools 入口
+是收缩、直接命令是放大）。
+
+## 真正的问题：补间期间那一大块只有窗口底色
+
+逐帧看 format 退出（改前）：
+
+```
+cy: 1062(0ms) 1062 1060 823(116) 532(135) 532(152) 285(166) 243(200) 242
+```
+
+窗口从 531 DIP 花 ~130ms 缩到 121 DIP，而这 130ms 里内容**已经换成主搜索空态**（只占 121 DIP）——
+剩下那四百多 DIP 全是窗口底色。浅色主题下就是一整块白、深色主题下是一整块深灰，看帧就是
+「工具界面先整块空掉，再慢慢缩成小窗」。cron 同理（560→121，差 439 DIP）。
+
+小落差的工具没有这个问题（translate 192→121 差 71 DIP、clipboard 165→121 差 44 DIP），
+补间期内容基本铺满，所以一直以来没人报。
+
+## 改法：落差超过 200 DIP 的退出走一次性跳变
+
+| 位置 | 改动 |
+|---|---|
+| `App._toolExitToSummon` | `ShowShell` 里在换 Content **之前**记「新内容是主搜索、旧内容不是」；`TweenHeightToContent` 的延迟回调开头消费并清零（那一笔补间是延后一拍跑的，不能在 `ShowShell` 里清） |
+| `App.ToolExitSnapThreshold` | 200 DIP：`窗口高 - 主搜索自然高` 超过它就 `SnapWindowHeight()` |
+| `App.ExitToolSizeMode` | 固定尺寸工具（cron / regex / translate / naming）同样判断，超阈值走 `SnapRestoreBounds()` |
+
+效果（实测）：
+
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| format 退出 | 1062→823→532→285→243，~200ms | **1062→242，1 帧**（80ms 处） |
+| cron 退出 | 867→468→301→248→242，~120ms | **1120→242，1 帧**（33ms 处） |
+| translate 退出 | 385→376→344→284→251→245→242 | 不变（仍补间，落差 71 DIP 未达阈值） |
+
+代价：大工具退出**没有收缩动画**了，观感从「缩」变成「切」。等用户判断要不要保留这个折中。
+
+## 验证
+
+| 项 | 结果 |
+|---|---|
+| 两条入口退出轨迹 | 都是 1 帧跳变，A/B 一致 |
+| 小落差工具 | translate 仍补间；clipboard 一直是直切（历史行为） |
+| `--selftest` | 153 全过（Release / Debug） |
+| UI 冒烟 | 探针连开 8 次（format/cron/translate/clipboard × 两入口），窗口位置与尺寸全对 |
+
+## 产物
+
+- `dist/PyTools-2.6.0-dev25-win64.zip`（单 exe，`2.6.0-dev25`），**工作区未提交、未打 tag**。
+  dev24 不作废（设置窗三条入口已验收通过，问题不同）。
+
+---
+
+# 2.6.0 收尾（2026-12-08）
+
+用户逐项确认：列表最后一项完整、快速连打不弹跳、`fav␣` 进组横移手感 OK、大工具退出观感 OK。
+DPI 100/125/150 与副屏两项无环境，挂起（不阻塞发布）。
+
+- 版本 `2.6.0-dev25` → `2.6.0`；Release / Debug 构建 + `--selftest` 153 全过；`--probe --debug` 启动冒烟通过。
+- 产物 `dist/PyTools-2.6.0-win64.zip`（331047 B，ProductVersion 2.6.0）。
+- 发布说明 `dist/release-notes-2.6.0.md`（Release 口径）、`docs/release-notes.md`（内部摘要）。
+- squash：`git reset --soft v2.5.0` → 单提交（32 文件 +5865/−366，含本节收尾记录），本地 tag `v2.6.0` 指向它。
+- ⚠️ 远端 tag 占用未确认：`git ls-remote` 报 `schannel: SSL/TLS handshake failed`（对照查 v2.5.0 同样失败）。
+  按约定不得当「未占用」，**发布前必须重试到拿真实结果**。
+- 状态：待用户说「可以发布」。

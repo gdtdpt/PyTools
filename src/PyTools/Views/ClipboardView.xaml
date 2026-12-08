@@ -16,7 +16,8 @@
         <Grid x:Name="ContentGrid">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
+                <!-- 主体行：列表顶对齐 + 提示条底对齐（与 SummonView 同构，2026-12-03 统一） -->
+                <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
             <Border Grid.Row="0"
@@ -45,7 +46,16 @@
                 </Grid>
             </Border>
 
-            <Grid Grid.Row="1" x:Name="ListArea">
+            <Grid x:Name="ListArea" Grid.Row="1" VerticalAlignment="Top" ClipToBounds="True">
+                <Grid x:Name="ListContent">
+                    <!-- 悬停滑移块（Core/HoverSlider）：与应用列表同一条实现——一块底色跟着鼠标所在行移动，
+                         行自己不再做 IsMouseOver 变色。早先这里是模板触发器瞬间换色，行间移动会「消失再出现」 -->
+                    <Canvas x:Name="HoverLayer" IsHitTestVisible="False">
+                        <Border x:Name="HoverBlock"
+                                Visibility="Collapsed"
+                                Background="{DynamicResource Bg.ItemHover}"
+                                CornerRadius="{DynamicResource Radius.Control}"/>
+                    </Canvas>
                 <ListBox x:Name="PART_List"
                          MaxHeight="{DynamicResource Layout.ListMaxHeight}"
                          Background="Transparent"
@@ -59,6 +69,10 @@
                     <ListBox.ItemContainerStyle>
                         <Style TargetType="ListBoxItem">
                             <Setter Property="Padding" Value="0"/>
+                            <!-- 与应用列表同一条规则（2026-12-03 统一）：选中层淡入走 MotionFx，
+                                 悬停底色交给列表上方的滑移块（行自己不再响应 IsMouseOver） -->
+                            <Setter Property="core:MotionFx.RowFade" Value="True"/>
+                            <Setter Property="core:MotionFx.SuppressHoverRow" Value="True"/>
                             <Setter Property="Template">
                                 <Setter.Value>
                                     <ControlTemplate TargetType="ListBoxItem">
@@ -67,16 +81,20 @@
                                                 CornerRadius="{DynamicResource Radius.Control}"
                                                 Margin="{DynamicResource Layout.ItemMargin}"
                                                 Padding="0">
-                                            <ContentPresenter/>
+                                            <Grid>
+                                                <Border x:Name="PART_HoverFx"
+                                                        Background="{DynamicResource Bg.ItemHover}"
+                                                        CornerRadius="{DynamicResource Radius.Control}"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"/>
+                                                <Border x:Name="PART_SelFx"
+                                                        Background="{DynamicResource Bg.ItemSelected}"
+                                                        CornerRadius="{DynamicResource Radius.Control}"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"/>
+                                                <ContentPresenter/>
+                                            </Grid>
                                         </Border>
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Bg.ItemHover}"/>
-                                            </Trigger>
-                                            <Trigger Property="IsSelected" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Bg.ItemSelected}"/>
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </Setter.Value>
                             </Setter>
@@ -160,6 +178,7 @@
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
+                </Grid>
                 <TextBlock x:Name="EmptyHint"
                            Text="暂无剪贴板记录"
                            Margin="0,14"
@@ -168,6 +187,87 @@
                            FontSize="{DynamicResource Font.Secondary}"
                            Visibility="Collapsed"/>
             </Grid>
+
+            <!-- 底部提示条：与应用列表同一套（结构、令牌、底对齐锚窗口下缘）。
+                 早先剪贴板视图没有这条，键位无处可看；列表的 Margin.Bottom 在 code-behind 里让位。 -->
+            <Border x:Name="HintBar"
+                    Grid.Row="1"
+                    VerticalAlignment="Bottom"
+                    Background="{DynamicResource Bg.Input}"
+                    BorderBrush="{DynamicResource Border.Input}"
+                    BorderThickness="0,1,0,0"
+                    Padding="12,5"
+                    Visibility="Collapsed">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left">
+                        <Border x:Name="ModeBadge"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0"
+                                Background="{DynamicResource Accent.Soft}"
+                                CornerRadius="3"
+                                ClipToBounds="True"
+                                Padding="6,1">
+                            <TextBlock Text="剪贴板"
+                                       Foreground="{DynamicResource Accent}"
+                                       FontSize="{DynamicResource Font.Secondary}"/>
+                        </Border>
+                        <TextBlock x:Name="HintOpenText" Text="粘贴"
+                                   VerticalAlignment="Center"
+                                   Foreground="{DynamicResource Text.Secondary}"
+                                   FontSize="{DynamicResource Font.Secondary}"/>
+                        <Border VerticalAlignment="Center"
+                                Margin="6,0,0,0"
+                                Background="{DynamicResource Bg.ItemHover}"
+                                BorderBrush="{DynamicResource Border.Input}"
+                                BorderThickness="1"
+                                CornerRadius="3"
+                                Padding="5,0">
+                            <TextBlock Text="↵"
+                                       Foreground="{DynamicResource Text.Secondary}"
+                                       FontSize="{DynamicResource Font.Secondary}"/>
+                        </Border>
+                        <TextBlock Text="选择"
+                                   VerticalAlignment="Center"
+                                   Margin="12,0,0,0"
+                                   Foreground="{DynamicResource Text.Secondary}"
+                                   FontSize="{DynamicResource Font.Secondary}"/>
+                        <Border VerticalAlignment="Center"
+                                Margin="6,0,0,0"
+                                Background="{DynamicResource Bg.ItemHover}"
+                                BorderBrush="{DynamicResource Border.Input}"
+                                BorderThickness="1"
+                                CornerRadius="3"
+                                Padding="5,0">
+                            <TextBlock Text="Ctrl+1…0"
+                                       Foreground="{DynamicResource Text.Secondary}"
+                                       FontSize="{DynamicResource Font.Secondary}"/>
+                        </Border>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                HorizontalAlignment="Right">
+                        <TextBlock Text="翻页"
+                                   VerticalAlignment="Center"
+                                   Foreground="{DynamicResource Text.Secondary}"
+                                   FontSize="{DynamicResource Font.Secondary}"/>
+                        <Border VerticalAlignment="Center"
+                                Margin="6,0,0,0"
+                                Background="{DynamicResource Bg.ItemHover}"
+                                BorderBrush="{DynamicResource Border.Input}"
+                                BorderThickness="1"
+                                CornerRadius="3"
+                                Padding="5,0">
+                            <TextBlock Text="Ctrl+N/P"
+                                       Foreground="{DynamicResource Text.Secondary}"
+                                       FontSize="{DynamicResource Font.Secondary}"/>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+            </Border>
         </Grid>
     </Border>
 </UserControl>

@@ -9,6 +9,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using PyTools.Core;
@@ -127,7 +128,7 @@ namespace PyTools.Views
         {
             InitializeComponent();
             _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2500) };
-            _toastTimer.Tick += delegate { Toast.Visibility = Visibility.Collapsed; _toastTimer.Stop(); };
+            _toastTimer.Tick += delegate { _toastTimer.Stop(); HideToast(); };
             _wrapTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
             _wrapTimer.Tick += delegate { WrapHint.Visibility = Visibility.Collapsed; _wrapTimer.Stop(); };
             _focusRetry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
@@ -136,12 +137,21 @@ namespace PyTools.Views
             PART_List.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnListScrollChanged));
             PART_List.PreviewMouseLeftButtonUp += OnListClick;
             SearchBox.TextChanged += delegate { OnSearchTextChanged(); };
+            // 输入法预输入监视（2026-12-07）：组字期间挂起刷新，上屏后补一次（见 OnSearchTextChanged）。
+            _ime = ImeGuard.Attach(SearchBox);
+            _ime.Ended += OnImeCompositionEnded;
             Actions.Invoked += OnActionInvoked;            // 面板选中执行 → 交给 App 层
             Actions.Dismissed += ExitActionModeInternal;    // Esc/Tab 收起 → 退出动作态
             PreviewKeyDown += OnViewPreviewKeyDown;
             PreviewMouseLeftButtonUp += OnViewPreviewMouseUp; // 底部「操作」键帽的鼠标呼出（根级 hit test）
             Loaded += delegate { _scroll = ListBadgeHelper.FindScroll(PART_List); };
+            // 悬停滑移块（2026-12-02）：鼠标在哪行，底色块就滑到哪行——替代逐行淡入淡出
+            _hoverSlider = HoverSlider.Attach(PART_List, HoverBlock);
         }
+
+        private readonly HoverSlider _hoverSlider;
+        private readonly ImeGuard _ime;
+        private bool _imePending;   // 组字期间文本变过 → 结束后补一次刷新（只补一次）
 
         /// <summary>索引（App 注入）。null 时搜索无结果。</summary>
         public AppIndex Index { get; set; }
@@ -220,18 +230,53 @@ namespace PyTools.Views
         /// <summary>呼出时重置：清空查询、收起列表、隐藏 toast（呼出即只有输入框，v1 同款）。</summary>
         public void ResetForSummon()
         {
-            _toastTimer.Stop();
-            Toast.Visibility = Visibility.Collapsed;
-            _wrapTimer.Stop();
-            WrapHint.Visibility = Visibility.Collapsed;
-            ExitActionModeInternal();
-            ExitToolListModeInternal();
-            ExitSearchModeInternal(false);
-            if (_listMode != SummonListMode.None) ExitModeListInternal();
-            if (_favGroup != null) ExitFavoriteGroupInternal();
-            _pendingKeys.Clear(); // 呼出重置：丢弃未注入的缓冲字符（视图切换期间可能残留）
-            SearchBox.Text = "";
-            SetListVisible(false);
+            // 🔴 整个重置期间置 _resetting（2026-12-07 第十三轮）：早先它只包住最后那句
+            // SetListVisible(false)，而前面的 SearchBox.Text="" / ExitToolListMode 等都会同步
+            // 触发「列表变空」。那时 _resetting 还是 false，于是走了**正常收起路径**——
+            // 延迟清列表（DeferCollapse）+ 钉列表高 + 朝「收起态」请求一次高度补间。
+            // 表现：从剪贴板/工具按 Esc 回来时，上一轮的搜索结果会在搜索框下面被看到一边缩一边消失
+            // （量出来的 collapsed 目标还是错的 313，窗口缩到一半又跳到 121，看着就是闪）。
+            // 换视图的几何由 App 统一接管，视图这边一律「立刻清、不请求高度」。
+            _resetting = true;
+            try
+            {
+                _toastTimer.Stop();
+                _toastSeq++; // 作废在途的淡出收尾
+                Toast.BeginAnimation(UIElement.OpacityProperty, null);
+                Toast.Opacity = 1;
+                MotionFx.SlideY(Toast, 6, 6, 0);
+                Toast.Visibility = Visibility.Collapsed;
+                MotionFx.SlideXY(ListContent, 0, 0, 0, 0, 0); // 上次呼出被打断的横移残留归零（2026-12-03）
+                _wrapTimer.Stop();
+                WrapHint.Visibility = Visibility.Collapsed;
+                ExitActionModeInternal();
+                ExitToolListModeInternal();
+                ExitSearchModeInternal(false);
+                if (_listMode != SummonListMode.None) ExitModeListInternal();
+                if (_favGroup != null) ExitFavoriteGroupInternal();
+                _pendingKeys.Clear(); // 呼出重置：丢弃未注入的缓冲字符（视图切换期间可能残留）
+                _imePending = false;  // 输入法组字中途被打断（热键再按一次）时别把挂起的刷新带进新一轮
+                if (_ime != null) _ime.Reset();
+                SearchBox.Text = "";
+                SetListVisible(false);
+            }
+            finally { _resetting = false; }
+            _listContext = CurrentListContext(); // 呼出后首屏由窗口高度过渡接管，容器不再单独淡入
+        }
+
+        /// <summary>
+        /// 壳已真正隐藏（Opacity 已到 0、Hide 已调）后由 App 调用：停掉所有延迟计时器并清空列表。
+        /// 必须在**隐藏之后**做——提前清会让窗口在淡出途中突然缩高、跳一下；留到隐藏后则完全不落帧。
+        /// 不清就会带进下一次呼出（「呼出先闪一眼上次的列表」，2026-12-03 反馈 6）。
+        /// </summary>
+        public void PrepareForHide()
+        {
+            CancelDeferredCollapse();
+            if (_pinTimer != null) _pinTimer.Stop();
+            _imePending = false; // 切走时挂起的组字刷新作废（否则回到搜索会莫名刷一次）
+            if (_ime != null) _ime.Reset();
+            CollapseListNow();
+            UpdateHintBar();
         }
 
         /// <summary>Esc / Tab 由 App 转问：操作模式先退回结果列表而非藏窗（Tab 为过渡期兼容）。返回是否已消费。</summary>
@@ -259,7 +304,6 @@ namespace PyTools.Views
             _toolListMode = true;
             SearchBox.Text = "";
             PART_Placeholder.Text = "过滤工具…";
-            ModeBadge.Visibility = Visibility.Visible;
             RefreshToolList();
             SearchBox.Focus();
         }
@@ -277,7 +321,6 @@ namespace PyTools.Views
             if (!_toolListMode) return;
             _toolListMode = false;
             PART_Placeholder.Text = "搜索应用…";
-            ModeBadge.Visibility = Visibility.Collapsed;
             // 回普通搜索态（v1 exitToolListMode 口径）：清空查询并收起列表；
             // 退模式只恢复空态，不保留过滤结果（避免残留半截列表）
             SearchBox.Text = "";
@@ -364,7 +407,6 @@ namespace PyTools.Views
             if (_listMode == SummonListMode.None) return;
             _listMode = SummonListMode.None;
             PART_Placeholder.Text = "搜索应用…";
-            ModeBadge.Visibility = Visibility.Collapsed;
             _suppressAliasTrigger = true;
             try { SearchBox.Text = ""; } finally { _suppressAliasTrigger = false; }
             SetListVisible(false);
@@ -375,22 +417,16 @@ namespace PyTools.Views
             if (_listMode == SummonListMode.Favorites)
             {
                 PART_Placeholder.Text = "过滤收藏夹…";
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "收藏夹";
             }
             else if (_listMode == SummonListMode.Workflows)
             {
                 PART_Placeholder.Text = "过滤工作流…";
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "工作流";
             }
             else if (_listMode == SummonListMode.Windows)
             {
                 // 信息行的去向（2026-12-01 验收反馈）：目标窗口说明进 placeholder，清单里全是实动作；
                 // 空过滤时可见，打字即隐藏（覆盖式 placeholder 口径）
                 PART_Placeholder.Text = WindowArrange.InfoLine(WindowsTarget);
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "窗口";
             }
         }
 
@@ -453,8 +489,6 @@ namespace PyTools.Views
             ExitSearchModeInternal(false);
             _favGroup = group;
             PART_Placeholder.Text = "过滤「" + group.Name + "」…";
-            ModeBadge.Visibility = Visibility.Visible;
-            ModeBadgeText.Text = "收藏夹 · " + group.Name;
             _suppressAliasTrigger = true;
             try { SearchBox.Text = filter ?? ""; } finally { _suppressAliasTrigger = false; }
             RefreshFavoriteGroup();
@@ -488,7 +522,6 @@ namespace PyTools.Views
                 return;
             }
             PART_Placeholder.Text = "搜索应用…";
-            ModeBadge.Visibility = Visibility.Collapsed;
             _suppressAliasTrigger = true;
             try { SearchBox.Text = ""; } finally { _suppressAliasTrigger = false; }
             SetListVisible(false);
@@ -502,7 +535,7 @@ namespace PyTools.Views
                 var again = Favs != null ? Favs.Find(_favGroup.Name) : null;
                 if (again == null) { ExitFavoriteGroupInternal(); return; }
                 _favGroup = again;
-                ModeBadgeText.Text = "收藏夹 · " + again.Name;
+                SetModeBadge("收藏夹 · " + again.Name);
                 RefreshFavoriteGroup();
                 return;
             }
@@ -555,9 +588,30 @@ namespace PyTools.Views
         /// <summary>输入变化统一入口：先试别名前缀，再走普通搜索/工具列表。</summary>
         private void OnSearchTextChanged()
         {
+            // 输入法预输入（组字）期间不响应（2026-12-07 用户反馈）：组字时 TextBox 的 Text 会被
+            // 逐键换成拼音字母，照常过滤就会拿拼音去匹配、列表一路乱跳；v1（Electron）侧是
+            // composition 期间忽略 input 的同款适配。结束后由 OnImeCompositionEnded 补一次刷新。
+            // 只判真正的合成状态：不建 composition 的输入法（亨利五笔）识别不了，那属于输入法侧
+            // 问题（2026-12-07 用户决定自行修输入法），这里不做「按停手时间猜编码」的兜底——
+            // 试过 320ms 静默窗，代价是所有输入都延迟、列表停手后还在弹跳，体验不可接受。
+            if (_ime != null && _ime.IsComposing)
+            {
+                _imePending = true;
+                return;
+            }
             Bench.KeyInputStart();
             try { OnSearchTextChangedCore(); }
             finally { Bench.KeyInputEnd(SearchBox.Text); }
+        }
+
+        /// <summary>组字结束：按最终文本补一次正常刷新（中途可能逐键触发了多次 TextChanged，只算一次）。</summary>
+        private void OnImeCompositionEnded()
+        {
+            if (!_imePending) return;
+            _imePending = false;
+            // 键处理路径（EnsureResultsFresh）可能已经同步补算过当前文本，别再重复刷一次。
+            if (_renderedQuery == SearchBox.Text) return;
+            OnSearchTextChanged();
         }
 
         private void OnSearchTextChangedCore()
@@ -644,7 +698,6 @@ namespace PyTools.Views
             _searchMode = false;
             _searchEngine = null;
             PART_Placeholder.Text = "搜索应用…";
-            ModeBadge.Visibility = Visibility.Collapsed;
             HintOpenText.Text = "打开";
             _suppressAliasTrigger = true;
             try { if (!keepQuery) SearchBox.Text = ""; }
@@ -695,9 +748,39 @@ namespace PyTools.Views
         {
             if (string.IsNullOrEmpty(message)) return;
             ToastText.Text = message;
-            Toast.Visibility = Visibility.Visible;
+            PlayToastIn();
             _toastTimer.Stop();
             _toastTimer.Start();
+        }
+
+        private int _toastSeq; // 淡出期间又来了新 toast：旧动画的收尾不能把新 toast 藏掉
+
+        /// <summary>Toast 淡入：自下 6px 上浮 + 淡入（令牌 Motion.FadeMs / Motion.MoveMs）。
+        /// 已经显示在屏上时只换文案，不重播——连续提示不该闪。</summary>
+        private void PlayToastIn()
+        {
+            _toastSeq++;
+            if (Toast.Visibility == Visibility.Visible && Toast.Opacity > 0.99) return;
+            Toast.Visibility = Visibility.Visible;
+            Toast.BeginAnimation(UIElement.OpacityProperty, null);
+            Toast.Opacity = 0;
+            MotionFx.SlideY(Toast, 6, 0, MotionFx.MoveMs("Motion.MoveMs"));
+            MotionFx.Fade(Toast, 1, MotionFx.Ms("Motion.FadeMs"));
+        }
+
+        /// <summary>Toast 淡出后收起（定时到期 / 呼出重置）。</summary>
+        private void HideToast()
+        {
+            if (Toast.Visibility != Visibility.Visible) return;
+            var seq = _toastSeq;
+            MotionFx.FadeThen(Toast, 0, MotionFx.Ms("Motion.FadeMs"), delegate
+            {
+                if (seq != _toastSeq) return; // 期间来了新 toast：保持显示
+                Toast.BeginAnimation(UIElement.OpacityProperty, null);
+                Toast.Opacity = 1;
+                MotionFx.SlideY(Toast, 6, 6, 0);
+                Toast.Visibility = Visibility.Collapsed;
+            });
         }
 
         private readonly DispatcherTimer _wrapTimer;   // 循环提示的自愈收起（1.6 秒）
@@ -921,67 +1004,516 @@ namespace PyTools.Views
                 (Stopwatch.GetTimestamp() - Bench.DispatchTicks) * 1000.0 / Stopwatch.Frequency);
         }
 
+        private bool _listVisible;
+
+        /// <summary>ResetForSummon 期间为 true：列表立即清、不发窗口高度补间（换视图的几何由 App 统一接管）。</summary>
+        private bool _resetting;
+
+        /// <summary>
+        /// 列表显隐 + 清单上下文切换的统一入口。
+        /// 显隐变化后请求一次窗口高度补间：窗口高度由 App 动（顶边锚定），
+        /// 提示条底对齐锚在窗口底边，所以补间全程可见——「先隐藏再显示」是旧版把提示条
+        /// 排进内容流、被窗口下缘裁掉的假象（2026-12-02 第三轮验收反馈）。
+        /// 收起方向延迟清内容（DeferCollapse）：内容跟着窗口一起缩，而不是先空掉再缩。
+        /// </summary>
         private void SetListVisible(bool visible)
         {
-            ListArea.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-            UpdateHintBar(); // 提示条随列表显隐联动（空态整条隐藏）
+            var wasVisible = _listVisible;
+            _listVisible = visible;
+
+            // 整体重置（呼出 / 切视图）时必须立刻清：之前这里也走「延迟收起」，结果窗口已经
+            // 重新显示、旧列表还挂着两百多毫秒才消失——用户看到的就是「呼出时先带出上次的结果
+            // 再消失」「剪贴板退出时列表退回上一个结果再消失」（2026-12-03 反馈 3 / 6）。
+            // 延迟收起只对「窗口不动、列表在页面内收缩」有意义（ESC 从清单退回搜索）。
+            if (_resetting)
+            {
+                CancelDeferredCollapse();
+                if (visible) { ListArea.Visibility = Visibility.Visible; _lastItemCount = _items.Count; }
+                else CollapseListNow();
+                UpdateHintBar();
+                _tweenTargetCollapsed = !visible;
+                return;
+            }
+
+            // 改内容之前先让 App 把窗口高度冻在「旧值」：窗口平时是 SizeToContent=Height，
+            // 列表一出现/一换层，WPF 就会在下一个布局里把窗口直接撑到目标高——补间根本拿不到起点
+            // （实测 from==to，看起来就是直切/闪一下）。冻结必须是同步的，否则已来不及。
+            //
+            // 两种形态：
+            //  · structural = 显隐变化，或换了一层清单（搜索 ↔ 收藏/工作流/窗口清单 ↔ 组）——
+            //    大动效（Motion.ListMs），列表整体展开/收缩；
+            //  · filter = 同一层内条目数变了（打字过滤）——短动效（Motion.FilterMs）。
+            var structural = visible != wasVisible || (visible && CurrentListContext() != _listContext);
+            var ms = structural ? MotionFx.MoveMs("Motion.ListMs") : MotionFx.MoveMs("Motion.FilterMs");
+
             if (!visible)
             {
-                PART_List.ItemsSource = null;
-                _items.Clear();
-                _generation++;
-                EmptyHint.Visibility = Visibility.Collapsed;
+                if (wasVisible)
+                {
+                    DeferCollapse();
+                    // 收缩期间**提示条必须保持原样**：内容还挂在窗口里，若此刻就把提示条按新上下文
+                    // （普通搜索 = 无徽章）改掉，看到的就是「列表项滞留、可背景/徽章已经走了」
+                    // —— 2026-12-03 反馈 1 的「ESC 退出时列表项滞留一闪」。
+                    // 统一由 DeferCollapse 的收尾（CollapseListNow 之后）换口径。
+                    _tweenTargetCollapsed = true;
+                    if (ms > 0)
+                    {
+                        var will0 = ListHeightWillChange;
+                        if (will0 != null) will0();
+                        PinListAreaHeight();
+                    }
+                    RequestHeightTween(ms, true);
+                    return;
+                }
+                UpdateHintBar();
+                return;
+            }
+
+            CancelDeferredCollapse();
+            ListArea.Visibility = Visibility.Visible;
+            PlayListContextTransition(); // 清单上下文变化才播（模式内过滤直切）
+            UpdateHintBar();             // 提示条显隐 + 给列表留出底部空间
+            _tweenTargetCollapsed = false;
+
+            // 同一层内条目变少：**直切**，不做高度补间。
+            // 补间期间列表已按新内容排好、窗口还停在旧高，中间那段大片空白就是
+            // 「项目已经变少了、下面空一块，过一会儿才缩」（2026-12-03 反馈 3）。
+            ApplyListGeometry(structural, ms);
+        }
+
+        /// <summary>落地一次列表区/窗口几何变化。</summary>
+        private void ApplyListGeometry(bool structural, double ms)
+        {
+            // 上一轮补间可能还钉着列表高，先解除：钉着旧自然高去交回 SizeToContent，窗口会按
+            // 那个旧高重排，表现就是「结果已经变少、列表却不变短」（2026-12-04 第八轮实测）。
+            if (_pinTimer != null) _pinTimer.Stop();
+            UnpinListAreaHeight();
+
+            if (!structural && ms > 0)
+            {
+                // 方向直接用条目数判断，不去量高度：数据刚换时 ListContent 的测量链还没失效完，
+                // Measure 会原样返回旧的自然高（实测 items=0 仍量回 480）。
+                var shrinking = _lastItemCount > 0 && _items.Count < _lastItemCount;
+                _lastItemCount = _items.Count;
+                if (shrinking)
+                {
+                    var direct = ListHeightChanged;
+                    if (direct != null) direct(0, 0); // 0 = 交回自动尺寸（立即贴合新内容）
+                    return;
+                }
+            }
+
+            // 展开方向（列表出现 / 变多）：冻结旧高再补到自然高，列表被窗口下缘逐帧裁出。
+            _lastItemCount = _items.Count;
+            if (ms > 0)
+            {
+                var will = ListHeightWillChange;
+                if (will != null) will();
+                PinListAreaHeight();
+            }
+            RequestHeightTween(ms, false);
+        }
+
+        /// <summary>
+        /// 补间期间把列表区钉在自然高。窗口比内容矮时，星号行会把 ListBox 压扁 → 内部滚动条
+        /// 闪一下就消失（逐帧截图能看到右侧竖条）。钉高后超出部分由 ListArea 的 ClipToBounds 裁掉，
+        /// 与内层滚动条无关；补间结束后解除钉高，交回自然排布。
+        /// </summary>
+        private DispatcherTimer _pinTimer;
+
+        private void PinListAreaHeight()
+        {
+            if (MotionFx.MoveMs("Motion.ListMs") <= 0) return; // 无补间（简洁模式）：不需要钉
+            UnpinListAreaHeight(); // 上一轮可能还钉着旧高，先解除再量（显式 Height 会压过 Measure）
+            var h = MeasureListAreaHeight();
+            _lastListHeight = h;
+            if (h > 0) ListArea.Height = h;
+            if (_pinTimer == null)
+            {
+                _pinTimer = new DispatcherTimer(DispatcherPriority.Background);
+                _pinTimer.Tick += delegate { _pinTimer.Stop(); UnpinListAreaHeight(); };
+            }
+            _pinTimer.Stop();
+            _pinTimer.Interval = TimeSpan.FromMilliseconds(MotionFx.MoveMs("Motion.ListMs") + 60);
+            _pinTimer.Start();
+        }
+
+        /// <summary>列表区自然高（扣掉 Margin：Height 不含外边距，DesiredSize 含）。</summary>
+        /// <summary>列表区自然高（扣掉 Margin：Height 不含外边距，DesiredSize 含）。
+        /// 必须连子链一起失效：只 InvalidateMeasure(ListArea) 时，内层 ListContent 的测量仍有效、
+        /// 可用尺寸也没变 → WPF 直接复用上一次的 DesiredSize（实测数据已清空仍量回 480）。</summary>
+        private double MeasureListAreaHeight()
+        {
+            var w = ListArea.ActualWidth > 0 ? ListArea.ActualWidth : 600;
+            PART_List.InvalidateMeasure();
+            ListContent.InvalidateMeasure();
+            ListArea.InvalidateMeasure();
+            ListArea.Measure(new Size(w, double.PositiveInfinity));
+            var h = ListArea.DesiredSize.Height - ListArea.Margin.Bottom;
+            return h > 0 ? h : 0;
+        }
+
+        private void UnpinListAreaHeight()
+        {
+            ListArea.ClearValue(FrameworkElement.HeightProperty);
+        }
+
+        /// <summary>窗口高度补间请求：显隐变化前冻结旧高（App 订阅），变化后量自然高再补（App 订阅）。</summary>
+        public event Action ListHeightWillChange;
+
+        /// <summary>窗口高度补间请求（App 订阅）：参数 = 内容自然高（已含阴影呼吸区边距）+ 补间时长。
+        /// 时长由视图给：换层 200ms、同层过滤 110ms（Motion.FilterMs），App 不再猜。</summary>
+        public event Action<double, double> ListHeightChanged;
+
+        private int _heightReqSeq;
+
+        /// <summary>本次高度请求的方向：true = 列表正在收（终点按「列表已收」量）。</summary>
+        private bool _tweenTargetCollapsed;
+
+        /// <summary>延后一拍请求高度补间：此刻列表数据刚换、布局还没跑，立刻量会拿到半截高度。</summary>
+        private void RequestHeightTween(double ms, bool collapsed)
+        {
+            _tweenTargetCollapsed = collapsed;
+            var seq = ++_heightReqSeq;
+            if (ms <= 0)
+            {
+                // 简洁模式 / 系统关闭动画：不冻结也不补，直接交回自动尺寸
+                var direct = ListHeightChanged;
+                if (direct != null) direct(0, 0);
+                return;
+            }
+            // 同步测量再交给 App：数据此刻已经填好，Measure 是同步的（实测 0.1~0.2ms）。
+            // 早先用 BeginInvoke(Loaded) 延后一拍，200% DPI 下渲染帧排队会把补间起点推后 ~60ms。
+            var handler = ListHeightChanged;
+            if (handler == null) return;
+            var h = collapsed ? MeasureCollapsedHeight() : MeasureNaturalHeight();
+            Logger.Debug("height req fire seq=" + seq + " natural=" + h.ToString("F1")
+                + " ms=" + ms + (collapsed ? " (collapsed)" : ""));
+            handler(h, ms);
+        }
+
+        /// <summary>列表区上一次的目标自然高（判断同层过滤是变多还是变少）。</summary>
+        private double _lastListHeight;
+
+        /// <summary>上一次渲染出来的条目数（同层过滤的方向判断：变少就直切）。</summary>
+        private int _lastItemCount;
+
+        /// <summary>
+        /// 内容自然高，即窗口高度补间的终点。
+        /// 不能读 ActualHeight——它此刻被旧窗口高钳着；用无限高重新 Measure 一次：
+        /// 星号行在无限约束下按内容自然排布，列表与提示条让位留白都会算进去。
+        /// 注意：FrameworkElement.DesiredSize 本身已含 Margin（阴影呼吸区 36+40），不能再加一次。
+        /// 量完立刻作废这次测量，让下一次布局回到窗口真实约束。
+        /// </summary>
+        private double MeasureNaturalHeight()
+        {
+            var w = ActualWidth > 0 ? ActualWidth : 600;
+            InvalidateSizeChain();
+            // 直接量 ContentGrid：UserControl 的模板层（ContentPresenter）会把同一 tick 内的
+            // 第二次无限高测量整个吞掉——量完还是上一次的 DesiredSize（2026-12-07 实测：
+            // 收起方向 629.2 不变、Grid 自己的 DesiredSize 却已经是 43）。
+            var inner = Math.Max(0, w - Margin.Left - Margin.Right
+                                    - RootBorder.BorderThickness.Left - RootBorder.BorderThickness.Right);
+            ContentGrid.Measure(new Size(inner, double.PositiveInfinity));
+            var total = ContentGrid.DesiredSize.Height
+                        + RootBorder.BorderThickness.Top + RootBorder.BorderThickness.Bottom
+                        + Margin.Top + Margin.Bottom;
+            Logger.Debug("measure natural: total=" + total.ToString("F1")
+                + " grid=" + ContentGrid.DesiredSize.Height.ToString("F1")
+                + " list=" + ListArea.DesiredSize.Height.ToString("F1") + "/" + ListArea.ActualHeight.ToString("F1")
+                + "/" + ListArea.Visibility
+                + " content=" + ListContent.DesiredSize.Height.ToString("F1")
+                + " box=" + PART_List.DesiredSize.Height.ToString("F1")
+                + " bar=" + HintBar.DesiredSize.Height.ToString("F1") + "/" + HintBar.Visibility
+                + " reserve=" + ListArea.Margin.Bottom.ToString("F1")
+                + " items=" + (PART_List.Items.Count)
+                + " pin=" + ListArea.Height.ToString("F1"));
+            InvalidateSizeChain(); // 量完整条链作废：下一次窗口布局回到真实约束，别拿无限高那次的缓存去排
+            return total;
+        }
+
+        /// <summary>
+        /// 把「测量缓存」整条链作废，再交回去量。
+        ///
+        /// 🔴 只 `InvalidateMeasure()` 自己是不够的（2026-12-07 实测）：它只把自己标脏，子链里
+        /// 那些「约束没变」的元素会把上一次的 DesiredSize 原样交回。日志实证——收起方向
+        /// （ListArea/HintBar 都已 Collapsed、子元素 DesiredSize 已经是 0）量回来仍是展开时的
+        /// 629.2，`ContentGrid.DesiredSize` 停在 551.2 不动。窗口随后按这个缓存值重排，
+        /// 高度就永久偏短/偏长，表现是「列表最后一项被提示条压住 / 露一截空白」。
+        /// 口径与 `MeasureListAreaHeight` 一致：那条链早就因为同样的坑连子链一起失效了。
+        /// </summary>
+        private void InvalidateSizeChain()
+        {
+            RootBorder.InvalidateMeasure();
+            ContentGrid.InvalidateMeasure();
+            ListContent.InvalidateMeasure();
+            ListArea.InvalidateMeasure();
+            PART_List.InvalidateMeasure();
+            HintBar.InvalidateMeasure();
+            InvalidateMeasure();
+        }
+
+        /// <summary>给 App 的空闲复核算一次内容自然高（含阴影呼吸区）。量完缓存已作废，不影响后续布局。</summary>
+        public double ProbeNaturalHeight()
+        {
+            return MeasureNaturalHeight();
+        }
+
+        /// <summary>
+        /// 收起方向的终点高：必须按「列表已收、提示条已隐」的形态量，
+        /// 否则此刻内容还挂着（延迟收就是为了让它跟着窗口一起缩），量到的是高个子自身。
+        /// 三行 Visibility 的来回切换都在同一个同步块里，不会落帧。
+        /// </summary>
+        private double MeasureCollapsedHeight()
+        {
+            var listVis = ListArea.Visibility;
+            var barVis = HintBar.Visibility;
+            ListArea.Visibility = Visibility.Collapsed;
+            HintBar.Visibility = Visibility.Collapsed;
+            try { return MeasureNaturalHeight(); }
+            finally
+            {
+                ListArea.Visibility = listVis;
+                HintBar.Visibility = barVis;
+                // 还原之后缓存里存的还是「收起态」的 DesiredSize：不作废的话，窗口交回
+                // SizeToContent 时会拿它重排，窗口就停在收起高度（2026-12-07 同上一条）。
+                InvalidateSizeChain();
             }
         }
 
+        private DispatcherTimer _collapseTimer;
+
+        /// <summary>有一笔「收缩完成后要清列表」的待办（见 CommitPendingCollapse）。</summary>
+        private bool _pendingCollapse;
+
+        /// <summary>
+        /// 收起时延后清内容：让列表跟着窗口一起缩，缩完再收。立刻清会露出
+        /// 「空列表 + 还很高的窗口」的一帧（逐帧截图实测），看着就是内容先消失、窗口再缩。
+        /// <para>
+        /// 真正落地由 App 的高度补间结束回调触发 `CommitPendingCollapse()`——时序精确，
+        /// 而且**必须早于**交回 SizeToContent：交回那一刻窗口按内容自然高重排，
+        /// 列表还没清就会把窗口又撑回去（实测一帧 313 DIP 的回弹，正是「退出时列表滞留一闪」）。
+        /// </para>
+        /// </summary>
+        private void DeferCollapse()
+        {
+            if (MotionFx.MoveMs("Motion.ListMs") <= 0) { CollapseListNow(); return; }
+            _pendingCollapse = true;
+            if (_collapseTimer == null)
+            {
+                _collapseTimer = new DispatcherTimer(DispatcherPriority.Background);
+                _collapseTimer.Tick += delegate { _collapseTimer.Stop(); CommitPendingCollapse(); };
+            }
+            _collapseTimer.Stop();
+            // 兜底：补间没跑起来（窗口不可见 / 被打断）时不能让内容永久挂着
+            _collapseTimer.Interval = TimeSpan.FromMilliseconds(MotionFx.MoveMs("Motion.ListMs") + 80);
+            _collapseTimer.Start();
+        }
+
+        /// <summary>App 的高度补间落定（或即将交回自动尺寸）时调用：把待清列表真正清掉。</summary>
+        public void CommitPendingCollapse()
+        {
+            if (!_pendingCollapse) return;
+            CancelDeferredCollapse();
+            CollapseListNow();
+            UpdateHintBar(); // 列表真收了：提示条随之隐藏 / 换回普通搜索口径
+        }
+
+        private void CancelDeferredCollapse()
+        {
+            _pendingCollapse = false;
+            if (_collapseTimer != null) _collapseTimer.Stop();
+        }
+
+        /// <summary>立刻收起列表（清空数据，提示条随之隐藏）。</summary>
+        private void CollapseListNow()
+        {
+            ListArea.Visibility = Visibility.Collapsed;
+            ListArea.BeginAnimation(FrameworkElement.HeightProperty, null);
+            UnpinListAreaHeight();
+            _lastListHeight = 0;
+            _lastItemCount = 0;
+            if (_hoverSlider != null) _hoverSlider.Reset();
+            if (PART_List.ItemsSource == null && _items.Count == 0) return;
+            PART_List.ItemsSource = null;
+            _items.Clear();
+            _generation++;
+            EmptyHint.Visibility = Visibility.Collapsed;
+        }
+
+        // ---- 清单上下文转场（2026-12-02 动效条目 4 / 7）----
+        //
+        // 只在「换了一层清单」时播：主搜索 ↔ 收藏/工作流/窗口清单 ↔ 工具列表 ↔ 收藏夹组。
+        // 同一层内的打字过滤一律直切——每键都淡一次会变成闪烁。
+
+        private string _listContext = "search";
+
+        private string CurrentListContext()
+        {
+            if (_favGroup != null) return "group";
+            if (_toolListMode) return "tools";
+            if (_listMode != SummonListMode.None) return "mode:" + _listMode;
+            return "search";
+        }
+
+        /// <summary>换了一层清单就播一次滑移（只动位置，不改透明度）。返回本次是否真的换了上下文。</summary>
+        private bool PlayListContextTransition()
+        {
+            var ctx = CurrentListContext();
+            if (ctx == _listContext) return false;
+            var prev = _listContext;
+            _listContext = ctx;
+            if (_hoverSlider != null) _hoverSlider.Reset(); // 换层后旧位置的悬停块不能留着
+            var ms = MotionFx.MoveMs("Motion.ListMs");
+            if (ms <= 0) return true; // 简洁模式 / 系统关闭动画：直切（但仍算一次上下文切换）
+
+            // **只有「进组 / 退组」是空间上的层级变化**，才做横向推进。
+            // 其余清单切换（搜索 ↔ 收藏/工作流/窗口清单 ↔ 工具列表）只靠窗口高度展开，
+            // 内容不再上下窜——早先这里统一 dy=10，与高度补间叠加，用户看到的就是
+            // 「进入清单时列表项向下弹一下」（2026-12-03 反馈 1）。
+            if (ctx != "group" && prev != "group") return true;
+
+            var dx = ctx == "group" ? 48 : -48; // 24 在 200% DPI 下几乎看不出方向（连续两轮反馈）
+            // 只动位置，不叠透明度：淡入会把整块内容冲淡，反而把「推动」的方向感吃掉了
+            MotionFx.SlideXY(ListContent, dx, 0, 0, 0, ms);
+            return true;
+        }
+
         /// <summary>底部提示条联动：列表可见时显示；「操作」段仅当前选中条目有可用动作时显示
-        /// （M4 工具可声明零动作 → 只显示「打开 ↵」）；动作面板打开期间整条隐藏避免重叠。</summary>
+        /// （M4 工具可声明零动作 → 只显示「打开 ↵」）。
+        /// 动作面板打开期间**不再整条隐藏**（2026-12-02 第三轮验收反馈：提示条没有消失的必要）——
+        /// 面板贴到提示条上缘，自己盖住右侧「操作」那一段。</summary>
         private void UpdateHintBar()
         {
             // 引擎前缀态：列表不可见但提示条要常显（徽章 = 引擎名，左侧动作文案 = 搜索）
             if (_searchMode)
             {
-                HintBar.Visibility = Visibility.Visible;
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = _searchEngine != null ? _searchEngine.Name + " 搜索" : "搜索";
+                SetHintBarShown(true);
+                SetModeBadge(_searchEngine != null ? _searchEngine.Name + " 搜索" : "搜索");
                 HintOpenText.Text = "搜索";
                 ActionsHint.Visibility = Visibility.Collapsed;
                 return;
             }
-            var listVisible = !_actionMode && ListArea.Visibility == Visibility.Visible;
-            HintBar.Visibility = listVisible ? Visibility.Visible : Visibility.Collapsed;
+            var listVisible = ListArea.Visibility == Visibility.Visible;
+            SetHintBarShown(listVisible);
             if (!listVisible) return;
             if (_toolListMode)
             {
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "工具列表";
+                SetModeBadge("工具列表");
             }
             else if (_favGroup != null)
             {
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "收藏夹 · " + _favGroup.Name;
+                SetModeBadge("收藏夹 · " + _favGroup.Name);
             }
             else if (_listMode == SummonListMode.Favorites)
             {
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "收藏夹";
+                SetModeBadge("收藏夹");
             }
             else if (_listMode == SummonListMode.Workflows)
             {
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "工作流";
+                SetModeBadge("工作流");
             }
             else if (_listMode == SummonListMode.Windows)
             {
-                ModeBadge.Visibility = Visibility.Visible;
-                ModeBadgeText.Text = "窗口";
+                SetModeBadge("窗口");
             }
-            else ModeBadge.Visibility = Visibility.Collapsed;
+            else SetModeBadge(null);
             HintOpenText.Text = "打开";
             var hasActions = false;
             var sel = SelectedIndex();
             if (sel >= 0 && sel < _items.Count) hasActions = AvailableActionCount(_items[sel].Entry) > 0;
             ActionsHint.Visibility = hasActions ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // ---- 清单徽章（2026-12-02 第三轮验收反馈）----
+        //
+        // 徽章出现 / 换文案时按宽度展开（文字被逐字「擦」出来），右边的「打开 ↵」跟着平滑右移——
+        // 此前是瞬间改 Visibility + Text，宽度一跳，观感就是提示条在闪。
+
+        private string _badgeText;
+
+        private void SetModeBadge(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                _badgeText = null;
+                ModeBadge.BeginAnimation(FrameworkElement.WidthProperty, null);
+                ModeBadge.Width = double.NaN;
+                ModeBadge.Visibility = Visibility.Collapsed;
+                return;
+            }
+            var shown = ModeBadge.Visibility == Visibility.Visible;
+            if (shown && text == _badgeText) return;
+
+            var from = shown ? Math.Max(0, ModeBadge.ActualWidth) : 0;
+            ModeBadgeText.Text = text;
+            _badgeText = text;
+            ModeBadge.Visibility = Visibility.Visible;
+            ModeBadge.BeginAnimation(FrameworkElement.WidthProperty, null);
+
+            var ms = MotionFx.MoveMs("Motion.MoveMs");
+            var to = BadgeNaturalWidth();
+            if (ms <= 0 || to <= 0) { ModeBadge.Width = double.NaN; return; }
+            ModeBadge.Width = to;
+            var anim = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(ms)) { EasingFunction = MotionFx.Ease };
+            anim.Completed += delegate
+            {
+                if (_badgeText != text) return; // 期间又换了文案：交给下一次补间收尾
+                ModeBadge.BeginAnimation(FrameworkElement.WidthProperty, null);
+                ModeBadge.Width = double.NaN;   // 交回自然宽，字体/缩放变化不残留
+            };
+            ModeBadge.BeginAnimation(FrameworkElement.WidthProperty, anim);
+            MotionFx.Fade(ModeBadge, 1, MotionFx.Ms("Motion.FadeMs"));
+        }
+
+        /// <summary>徽章自然宽 = 文字实测宽 + 左右 Padding（6,1）。</summary>
+        private double BadgeNaturalWidth()
+        {
+            ModeBadgeText.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            var pad = ModeBadge.Padding;
+            return Math.Ceiling(ModeBadgeText.DesiredSize.Width + pad.Left + pad.Right + ModeBadge.BorderThickness.Left);
+        }
+
+        /// <summary>提示条显隐（2026-12-02 动效条目 9）：从隐到显淡入，收起直切。
+        /// 只做整条——内部的「操作」段随选中行有无动作频繁切换，加动效会每次都闪。</summary>
+        private bool _hintBarShown;
+
+        private void SetHintBarShown(bool shown)
+        {
+            if (shown == _hintBarShown) return;
+            _hintBarShown = shown;
+            if (!shown)
+            {
+                HintBar.BeginAnimation(UIElement.OpacityProperty, null);
+                HintBar.Opacity = 1;
+                HintBar.Visibility = Visibility.Collapsed;
+                UpdateBarReserve();
+                return;
+            }
+            HintBar.Visibility = Visibility.Visible;
+            HintBar.Opacity = 0;
+            MotionFx.Fade(HintBar, 1, MotionFx.Ms("Motion.FadeMs"));
+            UpdateBarReserve();
+        }
+
+        /// <summary>给列表留出提示条的高度：提示条是底对齐浮层，不占内容流，列表得自己让位，
+        /// 否则最后一行会压在提示条下面（2026-12-02 第三轮改版）。</summary>
+        private void UpdateBarReserve()
+        {
+            var reserve = 0.0;
+            if (_hintBarShown)
+            {
+                // 🔴 只能用「无限高实测」的 DesiredSize，不能优先取 ActualHeight（2026-12-07 实测）。
+                // ActualHeight 是上一次 Arrange 的结果：提示条刚从 Collapsed 变可见、或内容刚换时，
+                // 它可能还停在「只有 Padding 5+5 + 上边框 1」的 11 DIP 空壳值，而真实高是 28.2。
+                // 列表于是只让出 11 → 最后一行被提示条压住 17 DIP，窗口也跟着矮 17 DIP，
+                // 而且这个错误留白会一直留着（只在提示条显隐时重算），表现就是用户截图里的
+                // 「列表最后一项显示不全」。
+                HintBar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                reserve = HintBar.DesiredSize.Height;
+            }
+            if (Math.Abs(ListArea.Margin.Bottom - reserve) < 0.5) return;
+            ListArea.Margin = new Thickness(0, 0, 0, reserve);
         }
 
         /// <summary>目标条目可用的动作数（无过滤查询）。动作面板与底部提示条共用同一张动作表，
@@ -1050,9 +1582,36 @@ namespace PyTools.Views
             if (items.Count == 0) return; // 无可用动作（如内置命令条目）不弹面板
             _actionMode = true;
             _actionTarget = target;
-            UpdateHintBar(); // 面板浮于提示条上方，打开期间整条隐藏
+            UpdateHintBar(); // 提示条不隐藏（第三轮验收反馈），面板改贴它的上缘
             Actions.PageStep = PageStep;
+            // 面板右下角对齐提示条本身：底边只留 6px 缝，刚好把右侧「操作 Ctrl+Enter」盖住，
+            // 左侧「打开 / 选择」与清单徽章仍露出来（2026-12-02 第三轮验收反馈）。
+            Actions.BottomReserve = HintBar.Visibility == Visibility.Visible ? 6 : 0;
             Actions.Show(RootBorder, items); // 定位/过滤/键位由组件内部负责
+        }
+
+        /// <summary>探针（--action-panel）：直接呼出动作面板供截图自验（跳过无动作的内置命令行）；
+        /// 结果未就绪时短暂重试。</summary>
+        public void ShowActionPanelForProbe()
+        {
+            TryShowActionPanelForProbe(0);
+        }
+
+        private void TryShowActionPanelForProbe(int tries)
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                var entry = _items[i].Entry;
+                if (entry == null || entry.IsCommand) continue;
+                if (BuildAppActions(entry).Count == 0) continue;
+                SetSelected(i);
+                EnterActionMode(entry);
+                return;
+            }
+            if (tries >= 15) return;
+            var retry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+            retry.Tick += delegate { retry.Stop(); TryShowActionPanelForProbe(tries + 1); };
+            retry.Start();
         }
 
         /// <summary>动作面板选中执行：交给 App 层（执行、toast、收起统一在那里处理）。</summary>

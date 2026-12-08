@@ -145,6 +145,18 @@ namespace PyTools.Core
                 Subtitle = "编辑工作流与启用搜索条目（直达设置「工作流」页）",
                 Aliases = new[] { "workflow", "工作流" },
                 IconKey = "Icon.Workflow"
+            },
+            // 设置入口（2026-12-02 验收反馈：v1 能打字呼出设置，v2 只剩托盘右键）：
+            // 唤醒词只留 settings（用户定稿：prefs / options / setting 都不要），
+            // 中文仍可靠标题「设置」与拼音首字母命中。
+            new BuiltinCommand
+            {
+                Id = "settings",
+                Kind = "view",
+                Title = "设置",
+                Subtitle = "外观、热键、工作流、收藏与工具选项",
+                Aliases = new[] { "settings" },
+                IconKey = "Icon.Settings"
             }
         };
 

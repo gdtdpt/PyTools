@@ -21,9 +21,22 @@
                 BorderBrush="{DynamicResource Border.Input}"
                 BorderThickness="1"
                 CornerRadius="{DynamicResource Radius.Control}"
-                Effect="{DynamicResource Fx.WindowShadow}">
+                Effect="{DynamicResource Fx.WindowShadow}"
+                RenderTransformOrigin="1,1">
+            <!-- 展开动画：自右下角（贴宿主那一角）0.96→1 + 淡入，时长走 Motion.PopMs（Core/MotionFx 驱动） -->
+            <Border.RenderTransform>
+                <ScaleTransform x:Name="CardScale" ScaleX="1" ScaleY="1"/>
+            </Border.RenderTransform>
             <StackPanel>
                 <!-- 行高 28 × 5 行 + Padding 6 = 146：最多同时 5 行，第 6 行起内部滚动 -->
+                <Grid>
+                <!-- 悬停滑移块：必须排在 ListBox 之前（Z 序在下），否则会盖住行文字 -->
+                <Canvas x:Name="HoverLayer" IsHitTestVisible="False">
+                    <Border x:Name="HoverBlock"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource Bg.ItemHover}"
+                            CornerRadius="{DynamicResource Radius.Control}"/>
+                </Canvas>
                 <ListBox x:Name="PART_Actions"
                          MaxHeight="146"
                          Background="Transparent"
@@ -34,6 +47,10 @@
                     <ListBox.ItemContainerStyle>
                         <Style TargetType="ListBoxItem">
                             <Setter Property="Padding" Value="0"/>
+                            <!-- 悬停/选中淡入（Core/MotionFx 附加行为）：模板里两个覆盖层按令牌补间 -->
+                            <Setter Property="core:MotionFx.RowFade" Value="True"/>
+                            <!-- 悬停底色改由滑移块统一画（Core/HoverSlider） -->
+                            <Setter Property="core:MotionFx.SuppressHoverRow" Value="True"/>
                             <Setter Property="Template">
                                 <Setter.Value>
                                     <ControlTemplate TargetType="ListBoxItem">
@@ -41,16 +58,21 @@
                                                 Background="Transparent"
                                                 CornerRadius="{DynamicResource Radius.Control}"
                                                 Margin="1,0">
-                                            <ContentPresenter/>
+                                            <Grid>
+                                                <Border x:Name="PART_HoverFx"
+                                                        Background="{DynamicResource Bg.ItemHover}"
+                                                        CornerRadius="{DynamicResource Radius.Control}"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"/>
+                                                <!-- 选中层在悬停层之上：悬停 + 选中同时为 1 时露出选中色 -->
+                                                <Border x:Name="PART_SelFx"
+                                                        Background="{DynamicResource Bg.ItemSelected}"
+                                                        CornerRadius="{DynamicResource Radius.Control}"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"/>
+                                                <ContentPresenter/>
+                                            </Grid>
                                         </Border>
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Bg.ItemHover}"/>
-                                            </Trigger>
-                                            <Trigger Property="IsSelected" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Bg.ItemSelected}"/>
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </Setter.Value>
                             </Setter>
@@ -86,6 +108,7 @@
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
+                </Grid>
                 <TextBlock x:Name="NoActionHint"
                            Text="没有匹配的操作"
                            Margin="14,10"

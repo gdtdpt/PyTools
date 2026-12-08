@@ -11,9 +11,15 @@ namespace PyTools.Native
     /// </summary>
     public static class Foreground
     {
-        private const int VerifySamples = 5;      // 每次尝试后采样次数
-        private const int VerifyIntervalMs = 100;
+        // 采样口径（2026-12-03 修「cron 多次开关后主界面卡住一段时间」）：
+        // 这段代码跑在 UI 线程上（CompleteHide 收尾），旧参数 5 采样 × 100ms × 3 次 = 最坏阻塞 1.5 秒。
+        // SetForegroundWindow 是同步 API，通常调用返回时前台已经切好，第一拍就能验证通过；
+        // 只有恢复失败时才会把 1.5 秒全睡完——而失败与否取决于焦点竞争，正是「不易复现」的来源。
+        // 改：采样更短更密（3×30ms），并给整条重试链一个总预算，超预算立刻收手交日志。
+        private const int VerifySamples = 3;      // 每次尝试后采样次数
+        private const int VerifyIntervalMs = 30;
         private const int MaxAttempts = 3;
+        private const int TotalBudgetMs = 300;    // 重试链总预算：超过就不再睡，宁可在日志里记一次失败
 
         public sealed class RestoreReport
         {
@@ -43,11 +49,16 @@ namespace PyTools.Native
             {
                 report.Attempts = attempt;
                 var set = TrySetForeground(target, attempt);
-                var verified = VerifyForeground(target);
+                var verified = VerifyForeground(target, sw);
                 report.Log.Add("attempt=" + attempt + " set=" + set + " verified=" + verified);
                 if (verified)
                 {
                     report.Restored = true;
+                    break;
+                }
+                if (sw.ElapsedMilliseconds > TotalBudgetMs)
+                {
+                    report.Log.Add("超出总预算 " + TotalBudgetMs + "ms，停止重试");
                     break;
                 }
             }
@@ -56,6 +67,10 @@ namespace PyTools.Native
             Logger.Info("foreground restore target=0x" + target.ToString("X") +
                         " restored=" + report.Restored + " attempts=" + report.Attempts +
                         " elapsed=" + sw.ElapsedMilliseconds + "ms");
+            // 这段是 UI 线程上的同步等待：耗时超过一帧预算就记 Warn（无需 --debug 也能落盘），
+            // 下次有人说「呼出没反应」时，这条能直接判定是不是前台恢复把它拖住了。
+            if (sw.ElapsedMilliseconds > 120)
+                Logger.Warn("foreground restore 阻塞 UI 线程 " + sw.ElapsedMilliseconds + "ms restored=" + report.Restored);
             return report;
         }
 
@@ -84,11 +99,13 @@ namespace PyTools.Native
             }
         }
 
-        private static bool VerifyForeground(IntPtr target)
+        /// <summary>采样验证，带总预算：预算用尽就带着「本次没验上」返回，绝不把 UI 线程睡死。</summary>
+        private static bool VerifyForeground(IntPtr target, System.Diagnostics.Stopwatch budget)
         {
             for (var i = 0; i < VerifySamples; i++)
             {
                 if (NativeMethods.GetForegroundWindow() == target) return true;
+                if (budget != null && budget.ElapsedMilliseconds > TotalBudgetMs) return false;
                 Thread.Sleep(VerifyIntervalMs);
             }
             return false;

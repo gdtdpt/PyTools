@@ -33,6 +33,9 @@ namespace PyTools.Core
 
         public static void Info(string message) { Write("INFO", message); }
 
+        /// <summary>调试模式是否开启（诊断代码用它跳过昂贵的采样）。</summary>
+        public static bool DebugEnabled { get { return _debug; } }
+
         public static void Debug(string message)
         {
             if (_debug) Write("DEBUG", message);

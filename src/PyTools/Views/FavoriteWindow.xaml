@@ -1,6 +1,7 @@
 <Window x:Class="PyTools.Views.FavoriteWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:core="clr-namespace:PyTools.Core"
         Title="收藏夹"
         Width="470" SizeToContent="Height" MaxHeight="640"
         WindowStyle="None" ResizeMode="NoResize"
@@ -89,6 +90,13 @@
                         BorderThickness="1"
                         CornerRadius="{DynamicResource Radius.Control}">
                     <Grid>
+                        <!-- 悬停滑移块：排在 ListBox 之前（Z 序在下），否则会盖住行文字 -->
+                        <Canvas x:Name="HoverLayer" IsHitTestVisible="False">
+                            <Border x:Name="HoverBlock"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource Bg.ItemHover}"
+                                    CornerRadius="4"/>
+                        </Canvas>
                         <ListBox x:Name="ItemList" Background="Transparent" BorderThickness="0"
                                  Padding="2" MaxHeight="298"
                                  HorizontalContentAlignment="Stretch"
@@ -100,23 +108,30 @@
                                     <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
                                     <!-- 改名收尾后焦点会落回行上：去掉虚线焦点框（与全局样式口径一致） -->
                                     <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                    <!-- 悬停/选中淡入（Core/MotionFx 附加行为）：模板里两个覆盖层按令牌补间 -->
+                                    <Setter Property="core:MotionFx.RowFade" Value="True"/>
+                                    <!-- 悬停底色改由滑移块统一画（Core/HoverSlider） -->
+                                    <Setter Property="core:MotionFx.SuppressHoverRow" Value="True"/>
                                     <Setter Property="Template">
                                         <Setter.Value>
                                             <ControlTemplate TargetType="ListBoxItem">
                                                 <Border x:Name="Bd" Background="Transparent"
                                                         CornerRadius="4" Padding="0" SnapsToDevicePixels="True">
-                                                    <ContentPresenter/>
+                                                    <Grid>
+                                                        <Border x:Name="PART_HoverFx"
+                                                                Background="{DynamicResource Bg.ItemHover}"
+                                                                CornerRadius="4"
+                                                                Opacity="0"
+                                                                IsHitTestVisible="False"/>
+                                                        <!-- 选中层在悬停层之上：悬停 + 选中同时为 1 时露出选中色 -->
+                                                        <Border x:Name="PART_SelFx"
+                                                                Background="{DynamicResource Bg.ItemSelected}"
+                                                                CornerRadius="4"
+                                                                Opacity="0"
+                                                                IsHitTestVisible="False"/>
+                                                        <ContentPresenter/>
+                                                    </Grid>
                                                 </Border>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="Bd" Property="Background"
-                                                                Value="{DynamicResource Bg.ItemHover}"/>
-                                                    </Trigger>
-                                                    <Trigger Property="IsSelected" Value="True">
-                                                        <Setter TargetName="Bd" Property="Background"
-                                                                Value="{DynamicResource Bg.ItemSelected}"/>
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
                                             </ControlTemplate>
                                         </Setter.Value>
                                     </Setter>

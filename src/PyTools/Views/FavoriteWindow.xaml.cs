@@ -165,6 +165,7 @@ namespace PyTools.Views
             _target = group;
             _onSaved = onSaved;
             _isNew = group == null;
+            HoverSlider.Attach(ItemList, HoverBlock); // 悬停滑移块（2026-12-02）
 
             TitleText.Text = _isNew ? "新建收藏夹" : "修改收藏夹";
 

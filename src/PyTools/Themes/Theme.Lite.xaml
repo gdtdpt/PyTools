@@ -19,4 +19,15 @@
     <!-- 动效：直切 -->
     <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.SummonMs">0</system:Double>
     <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.HideMs">0</system:Double>
+    <!-- 工具固定尺寸模式的窗口尺寸过渡（早于动效词表存在，此前漏覆盖 → 简洁模式仍在播 180ms 几何补间） -->
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.ToolResizeMs">0</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.CollapseMs">0</system:Double>
+    <!-- 动效词表（2026-12-02）：简洁模式一律直切，新增令牌必须在本文件同批登记为 0 -->
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.HoverMs">0</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.SelectMs">0</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.FadeMs">0</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.MoveMs">0</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.PopMs">0</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.ListMs">0</system:Double>
+    <system:Double xmlns:system="clr-namespace:System;assembly=mscorlib" x:Key="Motion.FilterMs">0</system:Double>
 </ResourceDictionary>

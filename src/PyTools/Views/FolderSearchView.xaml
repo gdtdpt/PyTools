@@ -10,43 +10,183 @@
     </UserControl.Resources>
 
     <Border x:Name="RootBorder"
+            VerticalAlignment="Bottom"
             Background="{DynamicResource Bg.Window}"
             BorderBrush="{DynamicResource Border.Window}"
             BorderThickness="1"
             CornerRadius="{DynamicResource Radius.Window}"
             Effect="{DynamicResource Fx.WindowShadow}">
+        <!-- 窗口高度在呼出时一次定死（头部 + 结果区上限），比内容高；内容整体贴**底边**排，
+             多出来的空间留在顶部 —— 那块是窗口的透明区域（露桌面，不是不透明底色），
+             因为窗口本身永远不跟着结果变，所以过滤期内容不会在窗口里上下滑（2026-12-08 第 21 轮）。
+             根 Border 这里必须 Bottom 对齐：默认 Stretch 会把自己的底色铺满整窗（= 一大片空白）。 -->
         <Grid>
             <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
+                <!-- 结果区在上、头部在下：窗口贴屏幕右下角，底边锚定 —— 输入框必须钉在底部不动，
+                     列表向上生长。与主搜索（顶边锚定、向下展开）正好镜像（2026-12-07 用户反馈）。 -->
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- 顶部：当前目录 + 输入框。
-                 自带顶部圆角（= Radius.Window）：WPF 的 Border 不会把子元素裁成圆角，
-                 这里不留圆角的话，白底矩形的直角会把外层圆角顶成直角（实测踩过）。 -->
+            <!-- 结果区（键位提示 + 列表）：整块由 PART_Body 裁剪，高度由代码补间。
+                 提示条在**最顶上**，列表紧随其下、紧贴搜索框 —— 新行从搜索框上方冒出来，
+                 像聊天记录一样把旧行往上推。
+                 内部一律 Auto 排布（补间期不能压扁 ListBox，否则星号行挤扁、滚动条闪），
+                 超出 PART_Body 当前高度的部分由 ClipToBounds 从底部裁掉（顶部对齐 = 先露提示条与首行）。 -->
             <Border Grid.Row="0"
-                    x:Name="PART_Header"
-                    Background="{DynamicResource Bg.Input}"
-                    BorderBrush="{DynamicResource Border.Input}"
-                    BorderThickness="0,0,0,1"
-                    CornerRadius="8"
-                    Padding="14,10,14,10">
+                    x:Name="PART_Body"
+                    Height="0"
+                    ClipToBounds="True"
+                    Visibility="Collapsed">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <TextBlock x:Name="PART_DirLabel"
-                               Grid.Row="0"
-                               Text=""
-                               FontSize="{DynamicResource Font.Secondary}"
-                               Foreground="{DynamicResource Text.Placeholder}"
-                               TextTrimming="CharacterEllipsis"
-                               Margin="0,0,0,4"/>
+                    <!-- 底部键位提示挪到最顶上：自带顶部圆角（理由同头部那圈的注释） -->
+                    <Border Grid.Row="0" x:Name="PART_Footer"
+                            Background="{DynamicResource Bg.Input}"
+                            BorderBrush="{DynamicResource Border.Input}"
+                            BorderThickness="0,0,0,1"
+                            CornerRadius="8,8,0,0"
+                            Padding="14,6"
+                            Visibility="Collapsed">
+                        <StackPanel Orientation="Horizontal">
+                            <Border Background="{DynamicResource Bg.ItemHover}"
+                                    BorderBrush="{DynamicResource Border.Input}"
+                                    BorderThickness="1"
+                                    CornerRadius="3"
+                                    Padding="5,0">
+                                <TextBlock Text="↵" FontSize="{DynamicResource Font.Secondary}"
+                                           Foreground="{DynamicResource Text.Secondary}"/>
+                            </Border>
+                            <TextBlock Text="打开"
+                                       Margin="6,0,0,0"
+                                       VerticalAlignment="Center"
+                                       FontSize="{DynamicResource Font.Secondary}"
+                                       Foreground="{DynamicResource Text.Secondary}"/>
+                            <TextBlock Text="↑↓ / Ctrl+J K 选择 · Ctrl+↵ 新窗口 · Esc 关闭"
+                                       Margin="16,0,0,0"
+                                       VerticalAlignment="Center"
+                                       FontSize="{DynamicResource Font.Secondary}"
+                                       Foreground="{DynamicResource Text.Placeholder}"/>
+                        </StackPanel>
+                    </Border>
 
-                    <Grid Grid.Row="1">
+                    <Grid Grid.Row="1" x:Name="PART_ListArea">
+                        <!-- 悬停滑移块（Core/HoverSlider）：浮层排在 ListBox 之前（Z 序在下），
+                             否则会盖住行文字；跟着鼠标所在行上下滑，比逐行淡入淡出稳。不吃鼠标事件。 -->
+                        <Canvas x:Name="HoverLayer" IsHitTestVisible="False">
+                            <Border x:Name="HoverBlock"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource Bg.ItemHover}"
+                                    CornerRadius="{DynamicResource Radius.Control}"/>
+                        </Canvas>
+
+                        <ListBox x:Name="PART_List"
+                                 MaxHeight="360"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 Padding="0,4,0,6"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                 ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                 VirtualizingPanel.IsVirtualizing="True"
+                                 VirtualizingPanel.VirtualizationMode="Recycling"
+                                 SelectionMode="Single">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Padding" Value="0"/>
+                                    <!-- 悬停/选中淡入（Core/MotionFx 附加行为）：模板里两个覆盖层按令牌补间 -->
+                                    <Setter Property="core:MotionFx.RowFade" Value="True"/>
+                                    <!-- 悬停底色改由列表上方的滑移块统一画（Core/HoverSlider），行自己不再淡入 -->
+                                    <Setter Property="core:MotionFx.SuppressHoverRow" Value="True"/>
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <!-- 底框必须叫 Bd：HoverSlider.RectOf 按这个名字取行矩形 -->
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <Border x:Name="Bd"
+                                                        Background="Transparent"
+                                                        CornerRadius="{DynamicResource Radius.Control}"
+                                                        Margin="{DynamicResource Layout.ItemMargin}">
+                                                    <Grid>
+                                                        <Border x:Name="PART_HoverFx"
+                                                                Background="{DynamicResource Bg.ItemHover}"
+                                                                CornerRadius="{DynamicResource Radius.Control}"
+                                                                Opacity="0"
+                                                                IsHitTestVisible="False"/>
+                                                        <!-- 选中层在悬停层之上：悬停 + 选中同时为 1 时露出选中色 -->
+                                                        <Border x:Name="PART_SelFx"
+                                                                Background="{DynamicResource Bg.ItemSelected}"
+                                                                CornerRadius="{DynamicResource Radius.Control}"
+                                                                Opacity="0"
+                                                                IsHitTestVisible="False"/>
+                                                        <ContentPresenter/>
+                                                    </Grid>
+                                                </Border>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <!-- 单行条目：行高 36 比通用列表的 48 紧凑（这里没有副标题，48 会显得空） -->
+                                    <Grid Height="36" Background="Transparent">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <Grid Grid.Column="0" Width="24" Height="24" Margin="6,0,12,0" VerticalAlignment="Center">
+                                            <Image Source="{Binding Icon}"
+                                                   Width="24" Height="24"
+                                                   RenderOptions.BitmapScalingMode="HighQuality"
+                                                   Visibility="{Binding Icon, Converter={StaticResource NotNullToVisible}}"/>
+                                        </Grid>
+
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding Name}"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   FontSize="{DynamicResource Font.Base}"
+                                                   Foreground="{DynamicResource Text.Primary}"/>
+
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding Detail}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="12,0,6,0"
+                                                   FontSize="{DynamicResource Font.Secondary}"
+                                                   Foreground="{DynamicResource Text.Placeholder}"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                        <TextBlock x:Name="PART_EmptyHint"
+                                   Text="没有匹配项"
+                                   Margin="0,16"
+                                   HorizontalAlignment="Center"
+                                   FontSize="{DynamicResource Font.Secondary}"
+                                   Foreground="{DynamicResource Text.Secondary}"
+                                   Visibility="Collapsed"/>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <!-- 头部：搜索框在上、当前目录在**下**（贴屏幕底边，视线不跟着窗口跑）。
+                 自带底部圆角（= Radius.Window）：WPF 的 Border 不会把子元素裁成圆角，
+                 这里不留圆角的话，白底矩形的直角会把外层圆角顶成直角（实测踩过）。 -->
+            <Border Grid.Row="1"
+                    x:Name="PART_Header"
+                    Background="{DynamicResource Bg.Input}"
+                    BorderBrush="{DynamicResource Border.Input}"
+                    BorderThickness="0"
+                    CornerRadius="8"
+                    Padding="14,10,14,10">
+                <StackPanel>
+                    <Grid>
                         <TextBox x:Name="PART_Input"
                                  Height="{DynamicResource Layout.SearchBoxHeight}"
                                  FontSize="{DynamicResource Font.Base}"
@@ -66,117 +206,13 @@
                                    Foreground="{DynamicResource Text.Placeholder}"
                                    Visibility="{Binding Text, ElementName=PART_Input, Converter={StaticResource EmptyToVisible}}"/>
                     </Grid>
-                </Grid>
-            </Border>
 
-            <!-- 结果列表：空查询时整块收起，窗口只剩输入框 -->
-            <Grid Grid.Row="1" x:Name="PART_ListArea" Visibility="Collapsed">
-                <ListBox x:Name="PART_List"
-                         MaxHeight="360"
-                         Background="Transparent"
-                         BorderThickness="0"
-                         Padding="0,2,0,4"
-                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         ScrollViewer.VerticalScrollBarVisibility="Auto"
-                         VirtualizingPanel.IsVirtualizing="True"
-                         VirtualizingPanel.VirtualizationMode="Recycling"
-                         SelectionMode="Single">
-                    <ListBox.ItemContainerStyle>
-                        <Style TargetType="ListBoxItem">
-                            <Setter Property="Padding" Value="0"/>
-                            <Setter Property="Template">
-                                <Setter.Value>
-                                    <ControlTemplate TargetType="ListBoxItem">
-                                        <Border x:Name="ItemBorder"
-                                                Background="Transparent"
-                                                CornerRadius="{DynamicResource Radius.Control}"
-                                                Margin="{DynamicResource Layout.ItemMargin}">
-                                            <ContentPresenter/>
-                                        </Border>
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource Bg.ItemHover}"/>
-                                            </Trigger>
-                                            <Trigger Property="IsSelected" Value="True">
-                                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource Bg.ItemSelected}"/>
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
-                                    </ControlTemplate>
-                                </Setter.Value>
-                            </Setter>
-                        </Style>
-                    </ListBox.ItemContainerStyle>
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <!-- 单行条目：行高 36 比通用列表的 48 紧凑（这里没有副标题，48 会显得空） -->
-                            <Grid Height="36" Background="Transparent">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto"/>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-
-                                <Grid Grid.Column="0" Width="24" Height="24" Margin="6,0,12,0" VerticalAlignment="Center">
-                                    <Image Source="{Binding Icon}"
-                                           Width="24" Height="24"
-                                           RenderOptions.BitmapScalingMode="HighQuality"
-                                           Visibility="{Binding Icon, Converter={StaticResource NotNullToVisible}}"/>
-                                </Grid>
-
-                                <TextBlock Grid.Column="1"
-                                           Text="{Binding Name}"
-                                           VerticalAlignment="Center"
-                                           TextTrimming="CharacterEllipsis"
-                                           FontSize="{DynamicResource Font.Base}"
-                                           Foreground="{DynamicResource Text.Primary}"/>
-
-                                <TextBlock Grid.Column="2"
-                                           Text="{Binding Detail}"
-                                           VerticalAlignment="Center"
-                                           Margin="12,0,6,0"
-                                           FontSize="{DynamicResource Font.Secondary}"
-                                           Foreground="{DynamicResource Text.Placeholder}"/>
-                            </Grid>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-
-                <TextBlock x:Name="PART_EmptyHint"
-                           Text="没有匹配项"
-                           Margin="0,16"
-                           HorizontalAlignment="Center"
-                           FontSize="{DynamicResource Font.Secondary}"
-                           Foreground="{DynamicResource Text.Secondary}"
-                           Visibility="Collapsed"/>
-            </Grid>
-
-            <!-- 底部键位提示（自带底部圆角，理由同顶部） -->
-            <Border Grid.Row="2" x:Name="PART_Footer"
-                    Background="{DynamicResource Bg.Input}"
-                    BorderBrush="{DynamicResource Border.Input}"
-                    BorderThickness="0,1,0,0"
-                    CornerRadius="0,0,8,8"
-                    Padding="14,6"
-                    Visibility="Collapsed">
-                <StackPanel Orientation="Horizontal">
-                    <Border Background="{DynamicResource Bg.ItemHover}"
-                            BorderBrush="{DynamicResource Border.Input}"
-                            BorderThickness="1"
-                            CornerRadius="3"
-                            Padding="5,0">
-                        <TextBlock Text="↵" FontSize="{DynamicResource Font.Secondary}"
-                                   Foreground="{DynamicResource Text.Secondary}"/>
-                    </Border>
-                    <TextBlock Text="打开"
-                               Margin="6,0,0,0"
-                               VerticalAlignment="Center"
+                    <TextBlock x:Name="PART_DirLabel"
+                               Text=""
                                FontSize="{DynamicResource Font.Secondary}"
-                               Foreground="{DynamicResource Text.Secondary}"/>
-                    <TextBlock Text="↑↓ / Ctrl+J K 选择 · Ctrl+↵ 新窗口 · Esc 关闭"
-                               Margin="16,0,0,0"
-                               VerticalAlignment="Center"
-                               FontSize="{DynamicResource Font.Secondary}"
-                               Foreground="{DynamicResource Text.Placeholder}"/>
+                               Foreground="{DynamicResource Text.Placeholder}"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,4,0,0"/>
                 </StackPanel>
             </Border>
         </Grid>

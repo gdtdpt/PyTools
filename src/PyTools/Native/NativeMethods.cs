@@ -136,6 +136,18 @@ namespace PyTools.Native
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
 
+        /// <summary>建空区域用来临时把窗口「裁没了」（呼出时挡掉 DWM 缓存的旧画面，见 App.ParkRegion）。</summary>
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+
+        /// <summary>hrgn 传 IntPtr.Zero = 恢复整窗区域。返回值 0 表示失败。</summary>
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
+
+        [DllImport("gdi32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DeleteObject(IntPtr hObject);
+
         /// <summary>逐屏有效 DPI。Win8.1+（shcore）；调用方需自行兜底旧系统。</summary>
         [DllImport("shcore.dll")]
         public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);

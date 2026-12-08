@@ -1,5 +1,39 @@
 # 发布说明
 
+## 2.6.0（2026-12-08）
+
+界面过渡全线接入：建立动效令牌词表与统一曲线，悬停滑移、选中、清单态跨界、动作面板展开、Toast、提示条、设置页、工具窗尺寸与列表 0↔N 高度过渡全部落地；简洁模式与系统「关闭动画」走直切兜底。同期修掉 `/` 快搜窗四类闪烁与设置窗打开时的白帧、焦点回跳。真机验收 dev1～dev25 二十五轮通过（DPI 100/125/150 与副屏两项无环境，挂起）。
+
+### 修复
+
+- **`/` 快搜窗几何跟内容**：分层窗口逐帧 `SetWindowPos` 每次重建 surface 需 15~55ms，画面滞后 → 输入框看起来在上下移动。改为呼出时一次定死窗口尺寸（`chrome + min(BodyCeiling, MaxBodyHeight)`，底边锚定），过滤期零几何操作，只写 `PART_Body.Height`；根 `Border` 改 `VerticalAlignment=Bottom`，多出区域透桌面。
+- **`/` 快搜窗再呼出残留**：`Hide()` 后 `Show()` 先露 DWM 缓存的旧表面；`Load()` 从未清 `_shown`。补 `ParkRegion`（`SetWindowRgn` 裁空 80ms）、起点 `Opacity=0.01`、`_shown.Clear()` 与 `SelectedIndex=-1`。
+- **`/` 快搜窗收缩补间**：条目从贴输入框一侧被逐帧吃掉 → 清空 / 收结果区直切。
+- **设置窗白帧**：DWM 给未呈现过内容的窗口垫白色表面（`Window.Background` / `HwndTarget.BackgroundColor` 均无效）→ `SourceInitialized` 里 `DWMWA_CLOAK(13)` 摘出合成，`ContentRendered` 下一拍解除，400ms 兜底。
+- **设置窗焦点回跳**：`HideSummon` 先藏壳导致前台 20~35ms 落到上一个应用 → 新增 `App.OpenSettingsByHandoff`（先 Show+Activate 新窗再 HideSummon）+ `_instantHideOnce`；`settings` / `workflow` 两条入口改调。
+- **设置窗再呼出闪旧内容 / 失焦抢焦点**：收起改 `instant: true` 或淡出到 0；`Deactivated` 收起 `restoreFocus: false`；Esc 收起仍 `true`。
+- **主搜索 Esc 退出闪**：列表收缩与内容切换同帧 → 变矮直切（入口先 `UnpinListAreaHeight()`）。
+- **列表最后一项被提示条压住**：列表区上限口径计入提示条与内边距。
+- **输入法组字乱跳**：`Core/ImeGuard.cs` 只认 `TextComposition` 事件，组字期间不按编码过滤（dev9~dev11 三轮，含 dev10 编码态静默窗整段回退）。
+- **工具退出回主搜索空底色**：补间期窗口仍是工具大小、内容已是 121 DIP 空态 → `_toolExitToSummon` + `ToolExitSnapThreshold=200` DIP，超阈值 `SnapWindowHeight`/`SnapRestoreBounds` 一帧跳完（format 1062→242、cron 1120→242）。
+
+### 新增
+
+- **动效令牌词表**（`Themes/Theme.xaml`）：`HoverMs 90 / SelectMs 130 / FadeMs 120 / MoveMs 150 / PopMs 140 / ListMs 200 / FilterMs 160` 等，`Theme.Lite.xaml` 全覆盖为 0；统一 `Motion.Ease` 曲线。
+- **`Core/MotionFx.cs`（新模块）**：令牌读取（缺令牌 = 0 = 直切）、`Fade` / `FadeThen` / `SlideY` / `SlideXY`（自帧推进）、`Drive` / `StopDrive` 通用数值补间、`RowFade` / `SuppressHoverRow` 附加行为、Reduce Motion 判定（`ClientAreaAnimation` + `--reduce-motion`）。
+- **`Core/HoverSlider.cs`（新模块）**：悬停滑移块，一块底色按 `RectOf(Bd)` 跨行移动，替代逐行淡入淡出；主搜索、剪贴板、动作面板三处接入。
+- **过渡接入**：动作面板自右下角 0.96→1 + 行 25ms 错峰；Toast 淡入淡出（打断先复位）；清单态跨界 `_lastListMode` 方向性横移 +4/-4/+8/-8；提示条淡入（动作提示直切）；设置页淡入（横移因测量型动画被取消而移除）；收藏夹组进 / 退方向性转场；列表 0 行↔有行一档高度补间。
+- **`Core/UiLagMonitor.cs`（新模块）**：主线程卡顿取样（400ms 一拍，>800ms 记录停顿、GC 计数、工作集）。
+
+### 改进
+
+- 工具窗几何补间改 Win32 `SetWindowPos` 四值同写（原四轴 `BeginAnimation` 只吃一轴，高度收尾才跳）。
+- 简洁模式与 Reduce Motion 不再被 `AnimateWindowBounds` 里 `if (ms <= 0) ms = 180` 拖进补间。
+
+### 升级说明
+
+- 从 2.5.0 直接替换 exe，配置与数据文件不动。旧 `windowBounds`（DIP 口径、无 `ver` 键）首次启动走默认位后按新口径落盘。
+
 ## 2.5.0（2026-12-02）
 
 窗口排布上线：呼出后 `win ` / `窗口 ` 进入排布清单，对呼出前焦点窗口一键左半屏 / 右半屏 / 最大化 / 居中，可恢复到排布前位置。真机验收通过（2.5.0-dev1～dev6 六轮迭代：信息行取消挪 placeholder、目标解析排除自身、图标实虚线区分、英文别名定稿）。

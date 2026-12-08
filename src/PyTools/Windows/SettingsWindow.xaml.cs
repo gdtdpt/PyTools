@@ -67,7 +67,19 @@ namespace PyTools.Windows
             _clipboardHotkeyApplier = clipboardHotkeyApplier;
             _positionResetter = positionResetter;
             _initialPage = initialPage; // 工作流搜索入口直达用；Loaded 刷新完后切换
-            SourceInitialized += (s, e) => SetDarkTitleBar();
+            SourceInitialized += (s, e) => { SetDarkTitleBar(); ApplyPreFrameBackground(); CloakForFirstFrame(); };
+            // 首帧内容已提交 → 解除遮挡。
+            // 🔴 不能直接在 `ContentRendered` 里解：那时 WPF 刚排完版，**合成表面里还可能是那张白底**
+            // （2026-12-08 复测：三次里仍有一次在解除点后露一帧 `255.0 / std 0.00`）。
+            // 要等下一帧真正提交（`CompositionTarget.Rendering` 第一拍）再解，白底已被内容覆盖。
+            ContentRendered += delegate { UncloakOnNextFrame(); };
+            var reveal = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(400)   // 兜底：ContentRendered 没来也不能把窗口永久藏住
+            };
+            reveal.Tick += delegate { reveal.Stop(); UncloakWindow(); };
+            _revealFallback = reveal;
+            Loaded += delegate { _revealFallback.Start(); };
         }
 
         // ---- 分类导航（2026-11-05 分栏改造）----
@@ -80,6 +92,10 @@ namespace PyTools.Windows
             ShowPage(radio != null ? radio.Tag as string : "general");
         }
 
+        private bool _firstPageShown; // 首次显示不做页面淡入（理由见 FadeInPage）
+        private bool _cloaked;        // 首帧就绪前被 DWM cloak（见 CloakForFirstFrame）
+        private System.Windows.Threading.DispatcherTimer _revealFallback;
+
         private void ShowPage(string tag)
         {
             PageGeneral.Visibility = tag == "general" ? Visibility.Visible : Visibility.Collapsed;
@@ -89,6 +105,43 @@ namespace PyTools.Windows
             PageContextMenu.Visibility = tag == "contextmenu" ? Visibility.Visible : Visibility.Collapsed;
             PageAi.Visibility = tag == "ai" ? Visibility.Visible : Visibility.Collapsed;
             PageApps.Visibility = tag == "apps" ? Visibility.Visible : Visibility.Collapsed;
+            var animate = _firstPageShown;
+            _firstPageShown = true;
+            FadeInPage(tag, animate);
+        }
+
+        /// <summary>分类页淡入（2026-12-02 动效条目 6）：页面 120ms 淡入 + 8px 横向位移。
+        /// 导航 pill 不做滑动（低频窗口，成本不抵收益）。
+        /// <para>
+        /// 🔴 **首次显示必须直切**（2026-12-07 逐帧实测）：`Window.Loaded` 触发时窗口已经呈现过一帧，
+        /// 此时把页面 `Opacity` 从 0 拉起来，实测「窗口出现 → 内容区亮度 24.2 停留 300ms → 才爬到 39.9」，
+        /// 用户看到的就是「设置窗打开时闪一下 / 空壳一会儿才出内容」。淡入只对**导航切页**有意义。
+        /// </para></summary>
+        private void FadeInPage(string tag, bool animate)
+        {
+            FrameworkElement page = null;
+            switch (tag)
+            {
+                case "general": page = PageGeneral; break;
+                case "websearch": page = PageWebSearch; break;
+                case "workflow": page = PageWorkflow; break;
+                case "clipboard": page = PageClipboard; break;
+                case "contextmenu": page = PageContextMenu; break;
+                case "ai": page = PageAi; break;
+                case "apps": page = PageApps; break;
+                default: return;
+            }
+            if (page == null) return;
+            var ms = MotionFx.Ms("Motion.FadeMs");
+            if (!animate || ms <= 0)
+            {
+                // 直切：必须连动画一起撤，否则上一次被打断的淡入会把 Opacity 拖回中途值
+                page.BeginAnimation(UIElement.OpacityProperty, null);
+                page.Opacity = 1;
+                return;
+            }
+            page.Opacity = 0;
+            MotionFx.Fade(page, 1, ms);
         }
 
         private void SetDarkTitleBar()
@@ -98,6 +151,86 @@ namespace PyTools.Windows
             if (source == null) return;
             var attribute = 1;
             NativeMethods.DwmSetWindowAttribute(source.Handle, 20, ref attribute, sizeof(int));
+            // 🔴 关掉 DWM 对该窗口的过渡动画（2026-12-07 逐帧实测）：设置窗从启动器切过来时，
+            // DWM 会给新显示的窗口做 ~200ms 整体淡入——实测画面亮度 27.8 → 45.1 爬了 333ms，
+            // 期间窗口是半透明的，后台窗口文字透过来糊成一片，用户看到的就是「打开时闪一下」。
+            // 这是系统级过渡，WPF 侧改 Opacity 治不了；DWMWA_TRANSITIONS_FORCEDISABLED(3) 才是开关。
+            var noTransition = 1;
+            NativeMethods.DwmSetWindowAttribute(source.Handle, 3, ref noTransition, sizeof(int));
+        }
+
+        /// <summary>
+        /// 把窗口「首帧之前」的填充色改成主题窗口底色，消掉打开瞬间的纯白帧。
+        /// <para>
+        /// 🔴 白帧是 WPF 的 `HwndTarget.BackgroundColor`（默认 **白**）画出来的：`Show()` 建好 HWND 后，
+        /// 到第一个 WPF 帧提交之间要经过一次布局 + 光栅化，这段（实测一帧 ~16~34ms）屏幕上就是这块纯白。
+        /// 2026-12-08 逐帧实测：窗口块均值 `255.0 / std 0.00`，同一帧窗口左侧桌面块 `236.9`（正常）
+        /// ⇒ 真白帧，不是 BitBlt 伪影（伪影会把整块缓冲区一起清空）。
+        /// </para>
+        /// <para>
+        /// 改这里而不是改 `Window.Background`：后者只画内容，管不到首帧之前那一帧。
+        /// 主题热切换（本窗口就是切换入口）要跟着重刷，否则深色主题下仍会闪浅色底。
+        /// </para>
+        /// </summary>
+        private void ApplyPreFrameBackground()
+        {
+            var source = PresentationSource.FromVisual(this) as System.Windows.Interop.HwndSource;
+            if (source == null || source.CompositionTarget == null) return;
+            var brush = TryFindResource("Bg.Window") as SolidColorBrush;
+            if (brush == null || brush.Color.A == 0) return;
+            source.CompositionTarget.BackgroundColor = brush.Color;
+        }
+
+        /// <summary>
+        /// 首帧就绪前把窗口从 DWM 合成里摘出去（`DWMWA_CLOAK`）。
+        /// <para>
+        /// 🔴 只改 `CompositionTarget.BackgroundColor` **不够**（2026-12-08 实测）：改完仍然是
+        /// `255.0 / std 0.00` 的一帧纯白 —— 那一帧不是 WPF 画的，是 DWM 给「还没呈现过内容的窗口」
+        /// 垫的白色表面。cloak 是系统专门为此提供的开关：被 cloak 的窗口仍 `WS_VISIBLE`、照常收消息、
+        /// 照常渲染，但不参与合成 ⇒ 屏幕上什么都不出现，也就没有白帧。
+        /// </para>
+        /// <para>
+        /// cloak 状态下的 `Activate()` 仍然生效（cloak 只影响合成，不影响前台判定），
+        /// 所以「Show 后立刻抢前台」的既有顺序不用改。
+        /// </para>
+        /// </summary>
+        private void CloakForFirstFrame()
+        {
+            var source = PresentationSource.FromVisual(this) as System.Windows.Interop.HwndSource;
+            if (source == null) return;
+            var on = 1;
+            NativeMethods.DwmSetWindowAttribute(source.Handle, 13 /* DWMWA_CLOAK */, ref on, sizeof(int));
+            _cloaked = true;
+        }
+
+        /// <summary>
+        /// 等**下一帧提交**再解除遮挡。`ContentRendered` 只说明排版完成，合成表面此时可能还是
+        /// 空白那张；多等一拍 `CompositionTarget.Rendering`（≈一个刷新周期）内容才真正上屏。
+        /// 有 400ms 兜底计时器，这里不设额外超时。
+        /// </summary>
+        private void UncloakOnNextFrame()
+        {
+            if (!_cloaked) return;
+            EventHandler tick = null;
+            tick = delegate
+            {
+                System.Windows.Media.CompositionTarget.Rendering -= tick;
+                UncloakWindow();
+            };
+            System.Windows.Media.CompositionTarget.Rendering += tick;
+        }
+
+        /// <summary>解除遮挡：幂等，`ContentRendered` 与 400ms 兜底都会调。</summary>
+        private void UncloakWindow()
+        {
+            if (!_cloaked) return;
+            _cloaked = false;
+            if (_revealFallback != null) _revealFallback.Stop();
+            var source = PresentationSource.FromVisual(this) as System.Windows.Interop.HwndSource;
+            if (source == null) return;
+            var off = 0;
+            NativeMethods.DwmSetWindowAttribute(source.Handle, 13, ref off, sizeof(int));
+            Logger.Debug("settings uncloak");
         }
 
         private void Window_Loaded(object sender, RoutedEventArgs e)
@@ -409,6 +542,7 @@ namespace PyTools.Windows
                       : "light";
             _config.SaveTheme(theme);
             ((PyTools.App)Application.Current).ApplyTheme();
+            ApplyPreFrameBackground(); // 首帧底色跟着主题走（否则深色主题下打开仍会闪浅色底）
         }
 
         private void OnContextMenuChanged(object sender, RoutedEventArgs e)

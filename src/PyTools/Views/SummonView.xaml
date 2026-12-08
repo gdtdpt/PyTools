@@ -18,8 +18,8 @@
         <Grid x:Name="ContentGrid">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
+                <!-- 主体行吃满剩余高度：窗口高度补间期间它比内容矮，底部提示条才能贴住窗口底边 -->
+                <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
             <Border Grid.Row="0"
@@ -49,8 +49,23 @@
                 </Grid>
             </Border>
 
-            <Grid Grid.Row="1" x:Name="ListArea" Visibility="Collapsed">
-                <ListBox x:Name="PART_List"
+            <!-- 主体：列表 + 底部提示条叠在同一行。
+                 列表顶对齐、按自然高排布，窗口变矮时是被窗口下缘裁掉（不会被压扁 → 不会冒出滚动条）；
+                 提示条底对齐，锚的是「窗口底边」，所以窗口高度补间全程可见，不再先隐藏再显示。
+                 列表的 Margin.Bottom 在 code-behind 里按提示条实际高留白。 -->
+            <Grid x:Name="ListArea" Grid.Row="1" VerticalAlignment="Top" Visibility="Collapsed" ClipToBounds="True">
+                <!-- 内容层：转场（滑移）作用在这一层；补间高度期间它的 Height 被钉成自然高，
+                     内层列表就不会被压扁（压扁会触发内部滚动条，边播边抖） -->
+                <Grid x:Name="ListContent">
+                    <!-- 悬停滑移块（Core/HoverSlider）：浮层排在 ListBox 之前（Z 序在下），
+                         否则会盖住行文字；跟着鼠标所在行上下滑，比逐行淡入淡出稳。不吃鼠标事件。 -->
+                    <Canvas x:Name="HoverLayer" IsHitTestVisible="False">
+                        <Border x:Name="HoverBlock"
+                                Visibility="Collapsed"
+                                Background="{DynamicResource Bg.ItemHover}"
+                                CornerRadius="{DynamicResource Radius.Control}"/>
+                    </Canvas>
+                    <ListBox x:Name="PART_List"
                          MaxHeight="{DynamicResource Layout.ListMaxHeight}"
                          Background="Transparent"
                          BorderThickness="0"
@@ -63,6 +78,10 @@
                     <ListBox.ItemContainerStyle>
                         <Style TargetType="ListBoxItem">
                             <Setter Property="Padding" Value="0"/>
+                            <!-- 悬停/选中淡入（Core/MotionFx 附加行为）：模板里两个覆盖层按令牌补间 -->
+                            <Setter Property="core:MotionFx.RowFade" Value="True"/>
+                            <!-- 悬停底色改由列表上方的滑移块统一画（Core/HoverSlider），行自己不再淡入 -->
+                            <Setter Property="core:MotionFx.SuppressHoverRow" Value="True"/>
                             <Setter Property="Template">
                                 <Setter.Value>
                                     <ControlTemplate TargetType="ListBoxItem">
@@ -71,16 +90,21 @@
                                                 CornerRadius="{DynamicResource Radius.Control}"
                                                 Margin="{DynamicResource Layout.ItemMargin}"
                                                 Padding="0">
-                                            <ContentPresenter/>
+                                            <Grid>
+                                                <Border x:Name="PART_HoverFx"
+                                                        Background="{DynamicResource Bg.ItemHover}"
+                                                        CornerRadius="{DynamicResource Radius.Control}"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"/>
+                                                <!-- 选中层在悬停层之上：悬停 + 选中同时为 1 时露出选中色 -->
+                                                <Border x:Name="PART_SelFx"
+                                                        Background="{DynamicResource Bg.ItemSelected}"
+                                                        CornerRadius="{DynamicResource Radius.Control}"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"/>
+                                                <ContentPresenter/>
+                                            </Grid>
                                         </Border>
-                                        <ControlTemplate.Triggers>
-                                            <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Bg.ItemHover}"/>
-                                            </Trigger>
-                                            <Trigger Property="IsSelected" Value="True">
-                                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Bg.ItemSelected}"/>
-                                            </Trigger>
-                                        </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </Setter.Value>
                             </Setter>
@@ -167,13 +191,17 @@
                            Foreground="{DynamicResource Text.Secondary}"
                            FontSize="{DynamicResource Font.Secondary}"
                            Visibility="Collapsed"/>
+                </Grid>
             </Grid>
 
             <!-- 底部提示条（Raycast 式）：左「打开 ↵」右「操作 Ctrl+Enter」；
                  「操作」段是鼠标呼出动作面板的触发点（点击 = Ctrl+Enter），
-                 选中条目无可用动作时整段隐藏；可见性由 code-behind 随列表联动 -->
+                 选中条目无可用动作时整段隐藏；可见性由 code-behind 随列表联动。
+                 底对齐 = 锚窗口底边（列表 Margin.Bottom 由 code-behind 让位），
+                 所以窗口高度补间期间它一直在画面里，只是随底边上下移动。 -->
             <Border x:Name="HintBar"
-                    Grid.Row="2"
+                    Grid.Row="1"
+                    VerticalAlignment="Bottom"
                     Background="{DynamicResource Bg.Input}"
                     BorderBrush="{DynamicResource Border.Input}"
                     BorderThickness="0,1,0,0"
@@ -185,11 +213,14 @@
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left">
+                        <!-- ClipToBounds：清单态徽章出现/改文案时按宽度展开（文字被逐字「擦」出来），
+                             不给裁剪就会在窄宽下溢出到「打开」上 -->
                         <Border x:Name="ModeBadge"
                                 VerticalAlignment="Center"
                                 Margin="0,0,8,0"
                                 Background="{DynamicResource Accent.Soft}"
                                 CornerRadius="3"
+                                ClipToBounds="True"
                                 Padding="6,1"
                                 Visibility="Collapsed">
                             <TextBlock x:Name="ModeBadgeText" Text="工具列表"
@@ -267,7 +298,7 @@
 
             <!-- toast：底部浮层（启动失败 / 死条目移除等提示），RowSpan 盖住整窗下缘 -->
             <Border x:Name="Toast"
-                    Grid.Row="0" Grid.RowSpan="3"
+                    Grid.Row="0" Grid.RowSpan="2"
                     VerticalAlignment="Bottom"
                     HorizontalAlignment="Center"
                     Margin="0,0,0,12"

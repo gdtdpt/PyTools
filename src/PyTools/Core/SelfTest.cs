@@ -1729,6 +1729,32 @@ namespace PyTools.Core
                 return null;
             }));
 
+            results.Add(Test("Theme：动效令牌两形态齐全且简洁模式为 0（防直切失效）", () =>
+            {
+                var light = new ResourceDictionary { Source = new Uri("pack://application:,,,/Themes/Theme.xaml") };
+                var lite = new ResourceDictionary { Source = new Uri("pack://application:,,,/Themes/Theme.Lite.xaml") };
+                var keys = new[] { "Motion.HoverMs", "Motion.SelectMs", "Motion.FadeMs", "Motion.MoveMs", "Motion.PopMs", "Motion.ListMs" };
+                foreach (var key in keys)
+                {
+                    if (!(light[key] is double)) return "浅色缺动效令牌: " + key;
+                    if ((double)light[key] <= 0) return "浅色动效令牌应为正数: " + key;
+                    if (!(lite[key] is double)) return "简洁模式缺动效令牌: " + key;
+                    if ((double)lite[key] != 0) return "简洁模式动效令牌应为 0（直切）: " + key;
+                }
+                // 既有令牌两形态都必须在，且简洁模式仍为 0
+                foreach (var key in new[] { "Motion.SummonMs", "Motion.HideMs", "Motion.ToolResizeMs", "Motion.CollapseMs" })
+                {
+                    if (!(light[key] is double)) return "浅色缺既有动效令牌: " + key;
+                    if (!(lite[key] is double)) return "简洁模式缺既有动效令牌: " + key;
+                    if ((double)lite[key] != 0) return "简洁模式既有动效令牌应为 0: " + key;
+                }
+                if (!(light["Motion.Ease"] is System.Windows.Media.Animation.IEasingFunction))
+                    return "缺统一缓动资源 Motion.Ease";
+                if (!(light["Motion.EaseSym"] is System.Windows.Media.Animation.IEasingFunction))
+                    return "缺对称缓动资源 Motion.EaseSym";
+                return null;
+            }));
+
             results.Add(Test("Naming：截断气泡——被省略号截断才挂 ToolTip", () =>
             {
                 var text = "依据：下单时间在中文业务语境通常指订单创建时刻，英文常用 placedAt / orderCreatedAt / createdAt 等命名";

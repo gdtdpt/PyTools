@@ -4,6 +4,8 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using PyTools.Core;
 
@@ -21,6 +23,8 @@ namespace PyTools.Views
     {
         private readonly List<ActionItem> _all = new List<ActionItem>();   // 本次呼出的全部可用动作
         private readonly List<ActionItem> _rows = new List<ActionItem>();  // 过滤后可见行
+        private readonly ImeGuard _ime;
+        private bool _imePending;   // 组字期间文本变过 → 上屏后补一次重建
         private FrameworkElement _anchor;
         private int _sel = -1;
 
@@ -33,17 +37,26 @@ namespace PyTools.Views
         /// <summary>Ctrl+N/P 步进条数（与列表一致，取 v2.pageStep）。</summary>
         public int PageStep { get; set; }
 
+        /// <summary>宿主底部需要让出的高度（DIP）：提示条可见时传「提示条高 + 缝」，面板就贴在它上缘，
+        /// 不再压到窗口最底下（2026-12-02 第三轮验收反馈：提示条不必消失）。</summary>
+        public double BottomReserve { get; set; }
+
         public bool IsOpen { get { return PART_Popup.IsOpen; } }
 
         public ActionPanel()
         {
             InitializeComponent();
             PageStep = 5;
-            PART_ActionFilter.TextChanged += delegate { if (IsOpen) Rebuild(); };
+            PART_ActionFilter.TextChanged += delegate { OnFilterTextChanged(); };
+            // 输入法预输入监视（2026-12-07）：面板过滤框同样按文本过滤，组字期间要挂起。
+            // 面板是独立 Popup HWND，ImeGuard 会挂到 Popup 自己的 HwndSource 上。
+            _ime = ImeGuard.Attach(PART_ActionFilter);
+            _ime.Ended += OnImeCompositionEnded;
             PART_Actions.PreviewMouseLeftButtonUp += OnActionClick;
             // 面板内按键：焦点在过滤框里时，事件从 Popup 根隧道到卡片
             Card.PreviewKeyDown += delegate(object sender, KeyEventArgs e) { if (HandleKey(e)) e.Handled = true; };
             Card.SizeChanged += delegate { UpdateOffsets(); }; // 过滤增减行时保持底边锚定
+            HoverSlider.Attach(PART_Actions, HoverBlock); // 悬停滑移块（2026-12-02）
         }
 
         /// <summary>呼出面板。anchor = 宿主根元素（定位基准，面板贴其右下角留 12px）。</summary>
@@ -58,10 +71,13 @@ namespace PyTools.Views
                 _all.Add(item);
             }
 
+            _imePending = false; // 每次打开都清掉上次残留的组字挂起
+            if (_ime != null) _ime.Reset();
             PART_ActionFilter.Text = "";
             Rebuild();
             if (anchor != null) PART_Popup.PlacementTarget = anchor;
             PART_Popup.IsOpen = true;
+            PlayEnter();
             PART_ActionFilter.Focus();
             // SizeToContent 之外的面板要等首帧布局完成才拿得到 ActualWidth/Height
             Dispatcher.BeginInvoke(new Action(UpdateOffsets), DispatcherPriority.Loaded);
@@ -71,11 +87,59 @@ namespace PyTools.Views
         public void Hide()
         {
             if (!PART_Popup.IsOpen) return;
+            ResetCardMotion(); // 中途收起时先复位（此刻行容器还在），下次打开从静止态开始
             PART_Popup.IsOpen = false;
             PART_Actions.ItemsSource = null;
             _all.Clear();
             _rows.Clear();
             _sel = -1;
+        }
+
+        // ---- 展开动效（2026-12-02，令牌驱动：Motion.PopMs 缩放淡入 + Motion.FadeMs 行错峰）----
+
+        /// <summary>面板自右下角（贴宿主那一角）0.96→1 淡入。
+        /// 2026-12-02 验收反馈「有点慢」：从 140ms + 行错峰（8 行 × 25ms，末行 340ms 才落定）
+        /// 收到 110ms 整体缩放淡入，行不再错峰——面板只有 3–5 行，错峰读起来是拖沓而不是层次。</summary>
+        private void PlayEnter()
+        {
+            var ms = MotionFx.MoveMs("Motion.PopMs");
+            if (ms <= 0)
+            {
+                ResetCardMotion();
+                return;
+            }
+            var ease = MotionFx.Ease;
+            var duration = TimeSpan.FromMilliseconds(ms);
+            Card.Opacity = 0;
+            Card.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, duration) { EasingFunction = ease });
+            CardScale.ScaleX = 0.96;
+            CardScale.ScaleY = 0.96;
+            CardScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.96, 1, duration) { EasingFunction = ease });
+            CardScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.96, 1, duration) { EasingFunction = ease });
+            ResetRowMotion();
+        }
+
+        /// <summary>行错峰：只在展开时播一次，过滤重建（Rebuild）不重播——否则每键都在抖。</summary>
+        private void ResetCardMotion()
+        {
+            Card.BeginAnimation(UIElement.OpacityProperty, null);
+            Card.Opacity = 1;
+            CardScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            CardScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            CardScale.ScaleX = 1;
+            CardScale.ScaleY = 1;
+            ResetRowMotion();
+        }
+
+        private void ResetRowMotion()
+        {
+            for (var i = 0; i < PART_Actions.Items.Count; i++)
+            {
+                var container = PART_Actions.ItemContainerGenerator.ContainerFromIndex(i) as FrameworkElement;
+                if (container == null) continue;
+                container.BeginAnimation(UIElement.OpacityProperty, null);
+                container.Opacity = 1;
+            }
         }
 
         /// <summary>键位策略（宿主 PreviewKeyDown 转交；返回 true 表示已消费）。
@@ -136,6 +200,25 @@ namespace PyTools.Views
             if (handler != null) handler(id);
         }
 
+        /// <summary>过滤框内容变化：输入法组字期间挂起，上屏后补一次（与主搜索同口径）。</summary>
+        private void OnFilterTextChanged()
+        {
+            if (!IsOpen) return;
+            if (_ime != null && _ime.IsComposing)
+            {
+                _imePending = true;
+                return;
+            }
+            Rebuild();
+        }
+
+        private void OnImeCompositionEnded()
+        {
+            if (!_imePending) return;
+            _imePending = false;
+            if (IsOpen) Rebuild();
+        }
+
         /// <summary>按过滤词重建可见行（标题与 id 双匹配，输英文 copy 也能命中 copy-name）。</summary>
         private void Rebuild()
         {
@@ -163,12 +246,14 @@ namespace PyTools.Views
             PART_Actions.ScrollIntoView(_rows[_sel]);
         }
 
-        /// <summary>贴宿主右下角（留 12px）。面板可伸出窗外，故不用宿主实际高度夹取。</summary>
+        /// <summary>贴宿主右下角（默认留 12px；宿主声明了 BottomReserve 时让到它上面）。
+        /// 面板可伸出窗外，故不用宿主实际高度夹取；纵向允许负值（卡片比窗口高时向上伸出去）。</summary>
         private void UpdateOffsets()
         {
             if (!PART_Popup.IsOpen || _anchor == null) return;
             PART_Popup.HorizontalOffset = Math.Max(0, _anchor.ActualWidth - 12 - Card.ActualWidth);
-            PART_Popup.VerticalOffset = Math.Max(0, _anchor.ActualHeight - 12 - Card.ActualHeight);
+            var inset = BottomReserve > 0 ? BottomReserve : 12;
+            PART_Popup.VerticalOffset = _anchor.ActualHeight - inset - Card.ActualHeight;
         }
 
         private void OnActionClick(object sender, MouseButtonEventArgs e)

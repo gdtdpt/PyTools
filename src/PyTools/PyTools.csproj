@@ -165,6 +165,7 @@
     <Compile Include="Core\CustomApps.cs" />
     <Compile Include="Core\FileIcons.cs" />
     <Compile Include="Core\IconCache.cs" />
+    <Compile Include="Core\ImeGuard.cs" />
     <Compile Include="Core\Pinyin.cs" />
     <Compile Include="Core\ContextMenuRegistry.cs" />
     <Compile Include="Core\Startup.cs" />
@@ -189,6 +190,9 @@
     <Compile Include="Core\Favorites.cs" />
     <Compile Include="Core\MatchScore.cs" />
     <Compile Include="Core\ModeAlias.cs" />
+    <Compile Include="Core\MotionFx.cs" />
+    <Compile Include="Core\HoverSlider.cs" />
+    <Compile Include="Core\UiLagMonitor.cs" />
     <Compile Include="Core\ListNav.cs" />
     <Compile Include="Core\WindowArrange.cs" />
     <Compile Include="Native\NativeMethods.cs" />

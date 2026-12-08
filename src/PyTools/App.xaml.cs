@@ -59,6 +59,7 @@ namespace PyTools
         private HwndSource _hotkeySource;
         private bool _capturedForeground; // 呼出前已记录前台
         private bool _skipFocusRestoreOnce; // 下一次藏窗不恢复前台焦点（独立窗口接管焦点时用）
+        private bool _instantHideOnce;      // 正在把前台转交给独立窗口：期间任何收起都直切（见 HandOffForeground）
         private Action _afterHide;          // 壳真正隐藏后要执行的动作（打开独立窗口用，一次性）
         private IntPtr _capturedTarget = IntPtr.Zero;
         private SynchronizationContext _uiContext;
@@ -82,15 +83,55 @@ namespace PyTools
             }
         }
 
+        /// <summary>
+        /// 崩溃取证（2026-12-03 用户反馈「非首次呼出后进入列表功能有机率直接崩掉」）：
+        /// 此前 WPF 的 Dispatcher 异常与后台线程异常都没人接，CLR 直接把进程干掉，
+        /// 日志里连一行都没有，只能靠猜。两条链都接上：
+        /// ① UI 线程异常 → 完整堆栈（含 InnerException）落日志 + 标记 Handled 继续跑。
+        ///    这类异常多发生在渲染/布局回调里，是单次失败；杀掉整个进程对用户更糟（丢托盘、丢热键）。
+        /// ② 后台线程异常 → 落日志（CLR 会终止进程，拦不住）。
+        /// 日志未初始化时（启动极早期）退化为直接写 exe 旁的 crash.log。
+        /// </summary>
+        private void InstallCrashHandlers()
+        {
+            DispatcherUnhandledException += delegate(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs ev)
+            {
+                DumpCrash("dispatcher", ev.Exception);
+                ev.Handled = true;
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs ev)
+            {
+                DumpCrash("appdomain", ev.ExceptionObject as Exception);
+            };
+        }
+
+        private int _crashCount;
+
+        private void DumpCrash(string source, Exception ex)
+        {
+            _crashCount++;
+            var text = "[" + source + " #" + _crashCount + "] " + (ex == null ? "(非 Exception 对象)" : ex.ToString());
+            try { Logger.Error(text); } catch { /* 日志未初始化：走文件兜底 */ }
+            try
+            {
+                File.AppendAllText(Path.Combine(AppDirectory, "crash.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text + Environment.NewLine);
+            }
+            catch { }
+        }
+
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+            InstallCrashHandlers(); // 早于任何业务代码：此前崩溃 = 进程静默消失、日志一片空白
             var args = new System.Collections.Generic.List<string>(e.Args);
             var debug = args.Contains("--debug");
             var bench = args.Contains("--bench");
             if (bench) PyTools.Core.SingleInstance.Suffix = ".Bench"; // 诊断实例：不与正式实例抢互斥体
             // 截图自验实例：--probe 让任意调试视图用 .Probe 互斥体，可与用户正在运行的正式实例并存
             if (args.Contains("--probe")) PyTools.Core.SingleInstance.Suffix = ".Probe";
+            // 减少动态效果自验（--reduce-motion）：按「系统关闭动画」口径跑，免改系统设置即可验收（动效优化 2026-12-02）
+            if (args.Contains("--reduce-motion")) PyTools.Core.MotionFx.ForceReduceMotion = true;
             // 快搜自验实例：--folder-search[=<目录>] 直接弹出快搜窗（不依赖资源管理器前台），独立互斥体
             var folderSearchArg = args.Find(a => a.StartsWith("--folder-search", StringComparison.Ordinal));
             if (folderSearchArg != null) PyTools.Core.SingleInstance.Suffix = ".FolderSearch";
@@ -198,6 +239,9 @@ namespace PyTools
                 _view.Favs = _favorites;                // 收藏（2.4.0 P0）
                 _view.LaunchRequested += OnLaunchRequested;
                 _view.ActionRequested += OnActionRequested;
+                // 列表显隐 / 清单切换后的窗口高度补间：视图只管内容，几何仍由 App 动
+                _view.ListHeightWillChange += OnSummonListHeightWillChange;
+                _view.ListHeightChanged += OnSummonListHeightChanged;
 
                 // 剪贴板历史（M3）：历史数据 + 监听 + 直呼视图。视图与启动器共用同一呼出壳（切 Content），
                 // 焦点恢复/动效/位置记忆全部复用，不新建窗口。
@@ -207,6 +251,7 @@ namespace PyTools
                 // 切 Content 时必须沿用同一份边距，否则剪贴板视图的圆角处会出现尖刺伪影。
                 if (_view != null) _clipView.Margin = _view.Margin;
                 _clipView.SelectRequested += OnClipboardSelectRequested;
+                _clipView.ContentHeightChanged += OnClipboardContentHeightChanged;
 
                 // VSCode 最近项目（M4 首项工具）：同样寄居呼出壳（切 Content），不新建窗口
                 _vscView = new VscProjectView { PageStep = _config.PageStep };
@@ -244,7 +289,9 @@ namespace PyTools
                 _window.Deactivated += (sender, eventArgs) =>
                 {
                     // M5 图钉在此挂钩：钉住时不响应失焦
-                    if (!debug) HideSummon();
+                    // restoreFocus:false —— 失焦意味着用户刚点了别的窗口，那个窗口就是用户想要的焦点。
+                    // 恢复「呼出前的前台」会把用户刚点的窗口压到后面（表现为几个窗口来回跳，2026-12-07）。
+                    if (!debug) HideSummon(restoreFocus: false);
                 };
                 _window.EscapePressed += delegate
                 {
@@ -345,6 +392,7 @@ namespace PyTools
                 }
 
                 Logger.Info("started, liteMode=" + _config.LiteMode + ", debug=" + debug);
+                UiLagMonitor.Start(); // 主线程卡顿取样：cron 多次开关后「卡住一段时间」的取证（2026-12-03）
 
                 // 探针：--explorer-test=<路径>[|select] 在资源管理器打开并抢前台（真机核验用）。
                 // **故意放在 debug 分支之前**：不建任何窗口 → 本进程就是"不在前台"的后台进程，
@@ -401,7 +449,26 @@ namespace PyTools
                         // 快搜窗自验：不要求资源管理器在前台，可直接指定目录与预填查询（无来源窗口 → 选目录退回新开窗口）
                         var dir = ArgValue(args, "--folder-search=");
                         if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = AppDirectory;
-                        ShowFolderSearch(dir, ArgValue(args, "--folder-query="), IntPtr.Zero);
+                        var folderQuery = ArgValue(args, "--folder-query=");
+                        _debugNoSummon = true; // 快搜自验：不再呼出主搜索窗，否则会盖在快搜窗上（探针抓到的是主窗）
+                        ShowFolderSearch(dir, folderQuery, IntPtr.Zero);
+
+                        // --fs-recall：1.8s 后**自动再呼出一次**（空态），配合「手动切走焦点」即可复现
+                        // 「列表有结果 → 切走 → 切回来按 /」整条路径（2026-12-08 第 22 轮）。
+                        // 收起故意不在这里做：交给真实失焦去触发，才能连「由后台抢回前台」一起测到。
+                        if (args.Contains("--fs-recall"))
+                        {
+                            var recallDir = dir;
+                            var showTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
+                            showTimer.Tick += delegate
+                            {
+                                showTimer.Stop();
+                                // 再呼出**不带查询**：真机上切回来按 `/` 就是这个空态，
+                                // 而残留表面是上一轮有列表的画面 —— 两者差别明显，肉眼一看便知。
+                                ShowFolderSearch(recallDir, null, IntPtr.Zero);
+                            };
+                            showTimer.Start();
+                        }
                     }
                     else if (args.Contains("--vsc")) ShowVsc();
                     else if (args.Contains("--format")) ShowFormat();
@@ -475,6 +542,25 @@ namespace PyTools
                     {
                         Logger.Info("win-list probe");
                         _view.EnterWindowsMode(_debugQuery ?? "");
+                    }
+                    // 动效自验（2026-12-02）：--action-panel 直接呼出动作面板、--toast 直接弹提示条
+                    if (args.Contains("--action-panel"))
+                    {
+                        Logger.Info("action-panel probe");
+                        _view.ShowActionPanelForProbe();
+                    }
+                    if (args.Contains("--toast"))
+                    {
+                        Logger.Info("toast probe");
+                        _view.ShowToast("探针提示：Toast 淡入自验");
+                    }
+                    // 工具窗尺寸过渡自验（--tool-resize）：壳已显示时切 cron，走「尺寸补间 + 新内容后段淡入」
+                    if (args.Contains("--tool-resize"))
+                    {
+                        Logger.Info("tool-resize probe");
+                        var delay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
+                        delay.Tick += delegate { delay.Stop(); ShowCron(); };
+                        delay.Start();
                     }
                     if (_debugQuery != null && debugFavGroup == null && !debugFavList && !debugWfList && !debugWinList)
                     {
@@ -794,7 +880,8 @@ namespace PyTools
         {
             var count = 0;
             if (_diffWindow != null) count++;
-            if (_settingsWindow != null) count++;
+            // 用 IsVisible 判活：设置窗可能已被预热构造但还没 Show，不能算「已打开的一档」
+            if (_settingsWindow != null && _settingsWindow.IsVisible) count++;
             return Math.Min(count, 2);
         }
 
@@ -853,6 +940,10 @@ namespace PyTools
             var sw = Stopwatch.StartNew();
             var alreadyVisible = _window.IsVisible;
 
+            // 冷呼出：先把上一次可能残留的「固定高度 / MinHeight / 在途补间」清干净，
+            // 否则窗口会带着上次的尺寸出现（搜索框 + 一大片空，或直接是工具窗大小）
+            if (!alreadyVisible && !_toolSizeMode) NormalizeSummonGeometry();
+
             if (!alreadyVisible)
             {
                 // 呼出前记录前台（进程内同步调用，零开销）——焦点恢复的依据
@@ -868,9 +959,25 @@ namespace PyTools
             // 尺寸模式：进入在内容切换前（冻结当前高度，避免 SizeToContent 瞬跳）；
             // 退出在内容切换后（还原高度按新内容自然尺寸实测）
             var wasToolMode = _toolSizeMode;
-            if (toolFixedSize.HasValue) EnterToolSizeMode(toolFixedSize.Value, alreadyVisible);
+            var toolResized = false;
+            if (toolFixedSize.HasValue) toolResized = EnterToolSizeMode(toolFixedSize.Value, alreadyVisible);
+
+            // 显示中切视图（搜索 ↔ 剪贴板 / 收藏清单 / 工具列表…）：同样在换内容前冻高度，
+            // 换完再补间到新内容的自然高——否则尺寸一变就是一下跳（2026-12-02 验收反馈：
+            // 剪贴板、清单态的高度变化只有淡入在闪，看不出过渡）
+            var heightTween = alreadyVisible && !toolFixedSize.HasValue && !wasToolMode && !_toolSizeMode;
+            if (heightTween) FreezeHeightForTween();
+
+            // 「工具视图 → 主搜索」这一程要不要做高度补间，交给下面两个落点判断（2026-12-08 第二十五轮）。
+            // 必须在 Content 换掉之前算：判据是「新内容是主搜索、旧内容不是」。
+            _toolExitToSummon = ReferenceEquals(content, _view) && !ReferenceEquals(_window.Content, _view);
+
+            // 切走主搜索（进工具 / 剪贴板 / 设置…）时先把它的列表收干净：否则 ESC 回来时
+            // 旧结果会在搜索框下面闪一帧（2026-12-04 第八轮，format/encode 退出可见）。
+            if (!ReferenceEquals(content, _view)) _view.PrepareForHide();
 
             _window.Content = content;
+            if (toolResized) FadeInContentAfterResize(MotionFx.MoveMs("Motion.ToolResizeMs"));
             // 切视图前统一收动作面板：面板是独立 Popup HWND，不随 Content 切换而消失（与 HideSummon 同理）
             _view.ExitActionMode();
             _vscView.ExitActionMode();
@@ -881,12 +988,23 @@ namespace PyTools
             reset();
 
             if (wasToolMode && !toolFixedSize.HasValue) ExitToolSizeMode(content, alreadyVisible);
+            else if (heightTween) TweenHeightToContent(MotionFx.MoveMs("Motion.ListMs"));
 
             if (!alreadyVisible)
             {
-                // 先置零透明度再显示：Show() 若以满透明度渲染首帧，随后的淡入会造成视觉闪跳
-                _window.Opacity = 0;
-                EnsureOnScreen();
+                // 🔴 Show 前给「近透明」而不是 0（2026-12-07 第十五轮逐帧实证）：
+                // Opacity=0 时 WPF 会整帧跳过提交，DWM 于是复用隐藏前缓存的表面——那是上一轮
+                // 的搜索词 + 结果列表（完全不透明）。用户看到的就是「呼出瞬间闪一下上次的画面」，
+                // 只在 instant 隐藏（切设置窗 / 工作流编辑器）之后出现，因为那条路径隐藏时表面不透明。
+                // 0.01 会正常渲染，上屏等于不可见，却能把一张新表面交给 DWM 盖掉旧缓存。
+                _window.Opacity = 0.01;
+                // 🔴 先停在屏幕外，等首帧渲染完再落位（2026-12-07 第十五轮逐帧实证）：
+                // Show() 到 WPF 提交首帧之间有 40~50ms，这段时间屏幕上是 DWM 缓存的旧表面
+                // （上一轮搜索词 + 结果列表）。把窗口停到屏幕外，这段空白期就发生在用户看不见的地方。
+                var parkHwnd = new WindowInteropHelper(_window).EnsureHandle();
+                var placement = ComputeSummonPlacement();
+                if (placement.Valid) EnsureOnScreen(); else EnsureOnScreenLegacy();
+                if (_hasHiddenOnce) ParkRegion(parkHwnd); // 首次显示时 DWM 没有旧表面，不必遮
                 _window.Show();
                 _window.Activate();
                 // 冷呼出同步聚焦：Window.Show() 同步完成 Loaded，此刻焦点立即可设。
@@ -904,19 +1022,48 @@ namespace PyTools
             if (!alreadyVisible)
             {
                 var ms = GetTokenDouble("Motion.SummonMs");
-                if (ms > 0)
-                {
-                    var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(ms)) { EasingFunction = new QuadraticEase() };
-                    _window.BeginAnimation(UIElement.OpacityProperty, anim);
-                }
-                else
-                {
-                    _window.Opacity = 1;
-                }
+                if (ms > 0) StartSummonFadeIn(ms);
+                else { UnparkRegion(); _window.Opacity = 1; }
             }
 
             sw.Stop();
             Logger.Info("summon show [" + tag + "] elapsed=" + sw.ElapsedMilliseconds + "ms");
+        }
+
+        /// <summary>
+        /// 呼出淡入：等第一帧（0.01 那帧占位）真正上屏之后再启动。
+        /// <para>
+        /// Show() 之后到 WPF 提交首帧之间有一到两帧的间隙，这期间屏幕上是什么由 DWM 缓存决定；
+        /// 若立刻开始 0→1 的淡入，动画会把窗口重新拉回 Opacity=0，WPF 于是又不提交，
+        /// 旧缓存就一直亮着（2026-12-07 第十五轮实测：10ms 处仍能看到上一轮的搜索词与蓝色选中行）。
+        /// 放到 Loaded 优先级（渲染之后）启动，届时首帧已在屏上，淡入从它接着走。
+        /// </para>
+        /// </summary>
+        private void StartSummonFadeIn(double ms)
+        {
+            var started = false;
+            var fadeWatch = Stopwatch.StartNew();
+            Action start = delegate
+            {
+                if (started) return;
+                started = true;
+                if (_window == null || !_window.IsVisible) return;
+                Logger.Info("summon reveal at " + fadeWatch.ElapsedMilliseconds + "ms");
+                UnparkRegion(); // 首帧已经是新内容了，恢复窗口区域
+                var anim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(ms)) { EasingFunction = new QuadraticEase() };
+                _window.BeginAnimation(UIElement.OpacityProperty, anim);
+            };
+            if (!_parkedRegion) { start(); return; } // 首次显示（无旧表面）：直接淡入，不付这 80ms
+            // 恢复区域只能等固定时长：WPF 的渲染事件（Rendering / ContentRendered）都比
+            // 实际提交到 DWM 早 40~60ms，实测据此恢复仍会露出旧画面。0.01 的第 N 帧上屏之后
+            // 缓存表面已经是近乎透明的新内容，此时恢复才安全。
+            var timer = new System.Windows.Threading.DispatcherTimer(
+                System.Windows.Threading.DispatcherPriority.Normal, Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(80)
+            };
+            timer.Tick += delegate { timer.Stop(); start(); };
+            timer.Start();
         }
 
         // ---- 工具固定尺寸模式（v1 setToolWindow 同语义：还原点 + 三次缓出插值 + 防重入）----
@@ -925,10 +1072,11 @@ namespace PyTools
         /// 进入工具固定尺寸模式：记还原点 → SizeToContent 切 Manual → 冻结当前高度 →
         /// 动画到目标尺寸（窗口中心锚定，钳制在虚拟屏内）。冷启动直呼无动画，直接按目标尺寸显示。
         /// 必须先于 Content 切换调用（否则 SizeToContent 高度瞬跳、动画形同虚设）。
+        /// 返回是否真的走了尺寸补间（调用方据此决定要不要给新内容做后段淡入）。
         /// </summary>
-        private void EnterToolSizeMode(Size target, bool windowVisible)
+        private bool EnterToolSizeMode(Size target, bool windowVisible)
         {
-            if (_toolSizeMode) return; // 已在模式内（cron 重入）：维持现状
+            if (_toolSizeMode) return false; // 已在模式内（cron 重入）：维持现状
             _toolSizeMode = true;
             _toolRestoreBounds = CaptureRestoreBounds(windowVisible);
             _window.SizeToContent = SizeToContent.Manual;
@@ -939,10 +1087,284 @@ namespace PyTools
                 _window.Width = Math.Min(target.Width, dipWork.IsEmpty ? SystemParameters.VirtualScreenWidth : dipWork.Width);
                 _window.Height = Math.Min(target.Height, dipWork.IsEmpty ? SystemParameters.VirtualScreenHeight : dipWork.Height);
                 _window.MinHeight = _window.Height; // 无动画路径没有完成回调，直接钉住（防内容挂载竞态把高度压回自然高）
-                return;
+                return false;
             }
             _window.Height = _window.ActualHeight; // 冻结当前高度，内容切换不再瞬跳
-            AnimateWindowBounds(TargetRectFor(target), GetTokenDouble("Motion.ToolResizeMs"));
+            var ms = MotionFx.MoveMs("Motion.ToolResizeMs"); // 几何位移：简洁模式或系统关闭动画时归零 = 直切
+            var targetRect = TargetRectFor(target);
+            Logger.Debug("tool size mode animate ms=" + ms + " from=" + _window.Left + "," + _window.Top
+                + " " + _window.ActualWidth + "x" + _window.ActualHeight + " to=" + targetRect);
+            AnimateWindowBounds(targetRect, ms, true);
+            return ms > 0;
+        }
+
+        // ---- 列表 0↔N 的窗口高度过渡（动效条目 1，2026-12-02 第三轮重做）----
+        //
+        // 三步走，缺一不可：
+        //   ① 视图显隐变化「之前」同步冻结窗口高（SizeToContent 切 Manual）——
+        //      平时窗口是 SizeToContent=Height，列表一出现 WPF 在同一个布局里就把它撑到目标高，
+        //      补间拿到的 from 已经等于 to（实测日志 from==to），表现就是直切/闪一下；
+        //   ② 视图换完内容、布局落定后量自然高（无限约束 Measure），作为补间终点；
+        //   ③ 从冻结高补到自然高，收尾交回 SizeToContent。
+        // 提示条在视图里是「底对齐 + 列表让位」的浮层，所以补间期间它始终贴在窗口底边、不会被裁掉。
+
+        private void OnSummonListHeightWillChange()
+        {
+            if (_window == null || !_window.IsVisible || _hiding || _toolSizeMode) return;
+            if (MotionFx.MoveMs("Motion.ListMs") <= 0) return; // 简洁模式/关闭动画：不冻，直切
+            if (_window.SizeToContent != SizeToContent.Height) return; // 已在补间中：起点保持
+            var h = _window.ActualHeight;
+            if (h <= 0) return;
+            _window.BeginAnimation(FrameworkElement.HeightProperty, null);
+            _window.SizeToContent = SizeToContent.Manual;
+            _window.Height = h;
+            Logger.Debug("summon height freeze " + h.ToString("F1"));
+        }
+
+        private void OnSummonListHeightChanged(double contentHeight, double ms)
+        {
+            if (_window == null || !_window.IsVisible || _hiding || _toolSizeMode)
+            {
+                SnapWindowHeight();
+                return;
+            }
+            var from = _window.ActualHeight;
+            var to = contentHeight;
+            if (ms <= 0 || from <= 0 || to <= 0) { SnapWindowHeight(); return; }
+
+            if (Math.Abs(to - from) < 2)
+            {
+                if (!_boundsTweening) { SnapWindowHeight(); return; } // 已经在目标上：交回自动尺寸
+                StopTweenAt(to); // 飞行中恰好经过新目标：就地停住，别继续飞向旧目标
+                Logger.Debug("summon height retarget-hit " + to.ToString("F1"));
+                return;
+            }
+
+            Logger.Debug("summon height tween " + from.ToString("F1") + " -> " + to.ToString("F1") + " ms=" + ms);
+            _window.SizeToContent = SizeToContent.Manual;
+            _window.BeginAnimation(FrameworkElement.HeightProperty, null);
+            _window.Height = from;
+            // 几何一律走 Win32（AnimateWindowBounds）：Window.Height 的 DoubleAnimation 在 200% DPI 下
+            // 实测只落 3 帧（629→613→281→199），等于没有过渡。工具窗的展开/收起早就验证过这条路。
+            AnimateWindowBounds(new Rect(_window.Left, _window.Top, _window.ActualWidth, to), ms, true);
+        }
+
+        /// <summary>就地停在同一高度（重定向命中目标时用）：停表 → 写终值 → 交回自动尺寸。</summary>
+        private void StopTweenAt(double height)
+        {
+            StopBoundsTween(false);
+            ApplyBounds(new Rect(_window.Left, _window.Top, _window.ActualWidth, height));
+            SnapWindowHeight();
+        }
+
+        /// <summary>换视图前把高度冻在当前值（SizeToContent 切 Manual）：新内容一挂上就不会瞬跳。</summary>
+        private bool _contentHeightTween;
+
+        /// <summary>本次切换是「工具视图 → 主搜索」（见 ShowShell）。</summary>
+        private bool _toolExitToSummon;
+
+        /// <summary>
+        /// 工具退出时「窗口高 - 主搜索自然高」超过这个值（DIP）就一次性跳变、不做高度补间。
+        /// <para>
+        /// 为什么（2026-12-08 第二十五轮逐帧实测）：补间期间窗口还是一整个工具大小，而内容已经
+        /// 换成只占 121 DIP 的主搜索空态 —— 剩下那块只有窗口底色，看起来就是「工具界面先整块空掉、
+        /// 再慢慢缩成小窗」。format（531→121）、cron（560→121）差 400+ DIP，空掉的那一大块非常显眼；
+        /// clipboard（165→121）、translate（192→121）差不到 100 DIP，补间反而更顺。
+        /// </para>
+        /// </summary>
+        private const double ToolExitSnapThreshold = 200;
+
+        private void FreezeHeightForTween()
+        {
+            // 已在 Manual = 有补间在飞：起点保持，只把「待量一次」的旗标再立起来（走重定向）
+            if (_window.SizeToContent == SizeToContent.Height)
+            {
+                var height = _window.ActualHeight;
+                if (height <= 0) return;
+                _window.BeginAnimation(FrameworkElement.HeightProperty, null);
+                _window.SizeToContent = SizeToContent.Manual;
+                _window.Height = height;
+            }
+            _contentHeightTween = true;
+        }
+
+        /// <summary>新内容挂上后补间到它的自然高度；高度差太小或令牌为 0 时直接交回 SizeToContent。
+        /// 测量必须延后一拍（Loaded 优先级）：切清单时 SetListVisible 会连发两次渲染事件，
+        /// 首帧测到的是「数据还没填完」的中间高度，补间会被打断成两段、看着像抖动。</summary>
+        private int _heightTweenSeq;
+
+        /// <summary>
+        /// 量「内容自然高」（DIP，含阴影呼吸区的 Margin），作为窗口高度补间的终点。
+        ///
+        /// 🔴 不要直接量 `UserControl` 自己（2026-12-07 第十三轮）：模板层（`ContentPresenter`）
+        /// 会把同一 tick 内的第二次无限高测量吞掉、原样交回上一次的 `DesiredSize`。
+        /// 从剪贴板/工具按 Esc 回主搜索时就是这条路径，量到的是**上一个视图的高度**（实测 313），
+        /// 窗口于是先补到 313、再被 `SizeToContent` 拉到 121 —— 看着就是「缩到一半跳一下」。
+        /// 主搜索改走它自己的口径（直接量 `ContentGrid`）；其余视图退回「作废后量自身」。
+        /// </summary>
+        private double MeasureContentHeight(FrameworkElement fe)
+        {
+            if (fe == null) return 0;
+            // 先跑一次真实布局：换完内容/清完列表之后，树的 DesiredSize 还是上一轮的状态，
+            // 直接做「无限高测量」会拿到那个旧值（实测：列表已 Collapsed、子元素 DesiredSize 已归零，
+            // 量回来仍是 183.2 = 43 + 112 + 28.2）。跑完真实布局，各层缓存才与当前内容一致。
+            fe.InvalidateMeasure();
+            _window.UpdateLayout();
+            if (ReferenceEquals(fe, _view)) return _view.ProbeNaturalHeight();
+            fe.Measure(new Size(_window.ActualWidth, double.PositiveInfinity));
+            return fe.DesiredSize.Height;
+        }
+
+        private void TweenHeightToContent(double ms)
+        {
+            if (!_contentHeightTween) return;
+            _contentHeightTween = false;
+            var seq = ++_heightTweenSeq;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                // 标志在这里消费：ShowShell 里紧接着就会返回，而这笔补间是延后一拍跑的
+                var exitToSummon = _toolExitToSummon;
+                _toolExitToSummon = false;
+                if (seq != _heightTweenSeq) return; // 又来了新的一次渲染：只跑最后一次
+                if (_window == null || !_window.IsVisible || _hiding || _toolSizeMode) return;
+                var fe = _window.Content as FrameworkElement;
+                if (ms <= 0 || fe == null) { SnapWindowHeight(); return; }
+                var from = _window.ActualHeight;
+                // 🔴 量自然高之前先跑一次真实布局（2026-12-07）：连续两次「无限高测量」会命中
+                // WPF 的测量缓存，第二次直接交回上一次的 DesiredSize（UserControl 的模板层尤其明显），
+                // 窗口就按那个旧值落定——表现为列表最后一项被提示条压住。先 UpdateLayout 让
+                // 上一次布局的约束回到窗口真实值，下面这次无限高测量的约束才算「变了」，必然重算。
+                var to = MeasureContentHeight(fe);
+                Logger.Debug("tween height ms=" + ms + " from=" + from + " to=" + to + " stc=" + _window.SizeToContent);
+                if (from <= 0 || to <= 0 || Math.Abs(to - from) < 2) { SnapWindowHeight(); return; }
+                // 从工具退回主搜索、落差又很大：不做补间（补间期那一段只有窗口底色 = 用户看到的「闪」）
+                if (exitToSummon && from - to > ToolExitSnapThreshold)
+                {
+                    Logger.Info("tool exit snap height " + from.ToString("F1") + " -> " + to.ToString("F1"));
+                    SnapWindowHeight();
+                    return;
+                }
+                _window.SizeToContent = SizeToContent.Manual;
+                _window.BeginAnimation(FrameworkElement.HeightProperty, null);
+                _window.Height = from;
+                var anim = new DoubleAnimation(to, TimeSpan.FromMilliseconds(ms)) { EasingFunction = MotionFx.SymEase };
+                anim.Completed += delegate { SnapWindowHeight(); };
+                _window.BeginAnimation(FrameworkElement.HeightProperty, anim);
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        /// <summary>
+        /// 剪贴板视图内条目数变化（打字过滤 / 历史更新）：窗口跟着一起变高变矮。
+        /// 与搜索列表同一条路——冻结旧高 → 量新自然高 → 补（短档 Motion.FilterMs）。
+        /// 早先剪贴板没有这条链，过滤时窗口只能靠 SizeToContent 硬跳（2026-12-03 反馈 1 / 3）。
+        /// </summary>
+        private void OnClipboardContentHeightChanged(bool shrinking)
+        {
+            if (_window == null || !_window.IsVisible || _hiding || _toolSizeMode) return;
+            if (_clipView == null || !ReferenceEquals(_window.Content, _clipView)) return;
+            FreezeHeightForTween();
+            if (shrinking)
+            {
+                // 变少直切（与主列表同口径）：补间期间列表已按新内容排好、窗口还停在旧高，
+                // 中间那段空白就是「列表变短了、过一会儿窗口才缩」。交回自动尺寸即贴合。
+                _contentHeightTween = false;
+                _heightTweenSeq++;   // 作废在途的一次性回调
+                SnapWindowHeight();
+                return;
+            }
+            TweenHeightToContent(MotionFx.MoveMs("Motion.FilterMs"));
+        }
+
+        /// <summary>撤销高度补间，交回 SizeToContent（动画结束 / 藏窗 / 途中内容变化时调用）。</summary>
+        private void SnapWindowHeight()
+        {
+            if (_window == null || _toolSizeMode) return;
+            StopBoundsTween(); // 高度补间也走这条渲染帧驱动：停下并写回最后一帧
+            // 交回自动尺寸之前，先把「收缩后待清」的列表清掉：SizeToContent=Height 会按当前内容
+            // 重新量一次，列表还挂着就会把窗口又撑回去（实测一帧回弹 = 退出时列表滞留一闪）。
+            if (_view != null) _view.CommitPendingCollapse();
+            if (_window.SizeToContent != SizeToContent.Manual) return;
+            _window.BeginAnimation(FrameworkElement.HeightProperty, null);
+            _window.SizeToContent = SizeToContent.Height;
+            _window.Height = double.NaN;
+            AuditSummonHeight(); // 交回自动尺寸后复核一次（缓存复用过旧 DesiredSize 时窗口会停错高）
+        }
+
+        /// <summary>
+        /// 空闲复核：窗口高度必须等于内容自然高。
+        ///
+        /// 为什么需要（2026-12-07 实测）：`SummonView.MeasureNaturalHeight` 早先只
+        /// `InvalidateMeasure()` 自己、没作废子链缓存，量回来的是上一次的 DesiredSize；
+        /// 窗口随后按这个值重排，高度就**永久**停在错的位置——表现是「列表最后一项被提示条压住」
+        /// 或「列表底下露一截空白」，而且不会自己恢复（要等下一次内容变化才重排）。
+        /// 测量侧已修（`InvalidateSizeChain`），这里再兜一层：发现不等就自愈一遍并落 WARN，
+        /// 下次真机若还有偏差，日志里能直接看到 actual / natural 两个数。
+        /// </summary>
+        private int _heightAuditSeq;
+
+        private void AuditSummonHeight()
+        {
+            if (_window == null || _view == null || !_window.IsVisible || _hiding || _toolSizeMode) return;
+            if (!ReferenceEquals(_window.Content, _view)) return;
+            var seq = ++_heightAuditSeq;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (seq != _heightAuditSeq) return;
+                if (_window == null || _view == null || !_window.IsVisible || _hiding || _toolSizeMode) return;
+                if (!ReferenceEquals(_window.Content, _view)) return;
+                if (_boundsTweening || _window.SizeToContent != SizeToContent.Height) return; // 还在飞：由那条链收尾
+                var actual = _window.ActualHeight;
+                var natural = _view.ProbeNaturalHeight();
+                if (natural <= 0 || actual <= 0) return;
+                if (Math.Abs(natural - actual) < 1) return;
+                Logger.Warn("summon height mismatch actual=" + actual.ToString("F1")
+                            + " natural=" + natural.ToString("F1") + " -> resnap");
+                NormalizeSummonGeometry(); // 回到「Height=NaN + SizeToContent=Height + 无在途补间」
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        /// <summary>
+        /// 窗口几何状态自愈（2026-12-02 第三轮验收反馈）：收起 / 冷呼出时强制回到
+        /// 「SizeToContent=Height + Height=NaN + MinHeight=0 + 无在途补间」。
+        ///
+        /// 为什么必须有：跨视图高度过渡会把窗口切到 Manual 并冻结一个 Height，而它的收尾依赖
+        /// Dispatcher 回调——藏窗、切视图、补间被打断都可能让回调提前 return，窗口就永久停在
+        /// Manual + 固定高度。表现是「呼出来只有搜索框，底下一大片空」（用户截图）以及
+        /// 「cron 第二次起没动效，直接闪出完整界面」（起点已经是目标尺寸，补间无从谈起）。
+        /// </summary>
+        private void NormalizeSummonGeometry()
+        {
+            if (_window == null || _toolSizeMode) return;
+            StopBoundsTween();
+            _contentHeightTween = false;
+            _heightTweenSeq++;              // 作废在途的高度补间回调
+            _window.BeginAnimation(FrameworkElement.HeightProperty, null);
+            _window.MinHeight = 0;
+            if (_window.SizeToContent != SizeToContent.Height) _window.SizeToContent = SizeToContent.Height;
+            if (!double.IsNaN(_window.Height)) _window.Height = double.NaN;
+        }
+
+        /// <summary>
+        /// 工具窗放大期间的新内容淡入（动效条目 5，2026-12-02）。
+        /// 2026-12-03 调：早先 BeginTime = 补间过半 + 从 0 淡入，前 110ms 是「空白窗口在放大」，
+        /// 连续开几次后观感就是「没有打开动效、内容突然闪出来」。改成从第一帧就 60% 可见、
+        /// 立即起淡入——内容跟着窗口一起露出来，放大过程才是连续的。
+        /// </summary>
+        private void FadeInContentAfterResize(double resizeMs)
+        {
+            var fe = _window != null ? _window.Content as FrameworkElement : null;
+            if (fe == null) return;
+            var fadeMs = MotionFx.Ms("Motion.FadeMs");
+            if (fadeMs <= 0 || resizeMs <= 0) { fe.Opacity = 1; return; }
+            fe.Opacity = 0.6;
+            var anim = new DoubleAnimation(0.6, 1, TimeSpan.FromMilliseconds(fadeMs)) { EasingFunction = MotionFx.Ease };
+            var target = fe;
+            anim.Completed += delegate
+            {
+                target.BeginAnimation(UIElement.OpacityProperty, null);
+                target.Opacity = 1;
+            };
+            fe.BeginAnimation(UIElement.OpacityProperty, anim);
         }
 
         /// <summary>
@@ -952,6 +1374,9 @@ namespace PyTools
         private void ExitToolSizeMode(object newContent, bool windowVisible)
         {
             if (!_toolSizeMode) return;
+            // 标志同步消费（这条路径不会延后执行）
+            var exitToSummon = _toolExitToSummon;
+            _toolExitToSummon = false;
             if (!windowVisible) { SnapRestoreBounds(); return; }
             _toolSizeMode = false; // 动画完成后回调据此恢复 SizeToContent（此前漏复位 → 高度被冻结在实测值，列表再变也撑不开窗口）
             _window.MinHeight = 0; // 先撤防线再动画：MinHeight 不撤会把收缩动画钳在工具尺寸上
@@ -959,10 +1384,17 @@ namespace PyTools
             var fe = newContent as FrameworkElement;
             if (fe != null)
             {
-                fe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                if (fe.DesiredSize.Height > 0) target.Height = fe.DesiredSize.Height; // 含 Margin
+                var natural = MeasureContentHeight(fe);   // 主搜索走 ContentGrid 口径，别量 UserControl
+                if (natural > 0) target.Height = natural; // 含 Margin
             }
-            AnimateWindowBounds(target, GetTokenDouble("Motion.ToolResizeMs"));
+            // 落差太大就一枪到位（理由见 ToolExitSnapThreshold）：补间期那一大块只有窗口底色
+            if (exitToSummon && _window.ActualHeight - target.Height > ToolExitSnapThreshold)
+            {
+                Logger.Info("tool exit snap bounds " + _window.ActualHeight.ToString("F1") + " -> " + target.Height.ToString("F1"));
+                SnapRestoreBounds();
+                return;
+            }
+            AnimateWindowBounds(target, MotionFx.MoveMs("Motion.CollapseMs"), false);
         }
 
         /// <summary>还原点捕获：窗口已显示用实值；未显示时 Left/Top 为 NaN（实测踩过：NaN 进 BeginAnimation 直接 ArgumentException），
@@ -1012,60 +1444,283 @@ namespace PyTools
             var boundHeight = hasWork ? dipWork.Height : SystemParameters.VirtualScreenHeight;
             var width = Math.Min(target.Width, boundWidth);
             var height = Math.Min(target.Height, boundHeight);
-            var cx = _window.Left + _window.ActualWidth / 2;
-            var cy = _window.Top + _window.ActualHeight / 2;
-            var x = Math.Max(left, Math.Min(cx - width / 2, left + boundWidth - width));
-            var y = Math.Max(top, Math.Min(cy - height / 2, top + boundHeight - height));
+            // 左上角锚定（2026-12-04 第八轮）：原先按窗口中心伸缩，「主搜索小窗 → 工具大窗」会先上移再展开，
+            // 与「在 tools 列表里进入工具」的观感不一致（用户反馈两种入口行为不同）。
+            // 改成保持左上角、向右下展开；只有右下越界时才回退，保证工具窗完整落在工作区内。
+            var x = Math.Max(left, Math.Min(_window.Left, left + boundWidth - width));
+            var y = Math.Max(top, Math.Min(_window.Top, top + boundHeight - height));
             return new Rect(x, y, width, height);
         }
 
-        /// <summary>四轴 180ms 三次缓出插值（v1 同参数：1-(1-p)³），全部完成后回调。</summary>
-        private void AnimateWindowBounds(Rect to, double ms)
+        // ---- 窗口几何补间（工具固定尺寸模式的进入 / 退出）----
+        //
+        // 不碰 Window.Left/Top/Width/Height 的动画：逐帧探针实测（2026-12-02），四轴同时动时
+        // WPF 的 Window 只把一轴落到窗口上（宽度逐帧在走，高度一路停在上一次的布局值，直到收尾的
+        // MinHeight 才一跳到位）；只单轴动画 Height 时又完全正常。逐帧写本地值也不行——高度照样滞后，
+        // 末端还会来回抖（宽度每帧变化牵动重排）。
+        // 结论：几何补间整段走 Win32 SetWindowPos（物理像素，一枪四值），WPF 只负责在落定时把
+        // 托管层读数对齐；驱动用 CompositionTarget.Rendering（每渲染帧一次，与 WPF 自己动画同节拍）。
+        private const uint SwpNoZOrder = 0x0004;
+        private const uint SwpNoActivate = 0x0010;
+        private const uint SwpNoOwnerZOrder = 0x0200;
+
+        private bool _boundsTweening;
+        private long _boundsLastStepMs; // 上一次真正下发 SetWindowPos 的时刻（节流用）
+        private const double BoundsStepMinMs = 10;
+        private Stopwatch _boundsClock;
+        private NativeMethods.NativeRect _boundsFromPhys;
+        private NativeMethods.NativeRect _boundsToPhys;
+        private Rect _boundsFromDip;
+        private Rect _boundsTo;
+        private double _boundsMs;
+        private bool _boundsSymmetric; // 用对称曲线（展开）还是快起慢收（回缩）
+        private Rect _boundsLastDip; // 最后一帧的 DIP 几何：补间被打断时写回托管层，位置记忆才不落半截数据
+
+        /// <summary>四轴缓出补间到目标矩形；ms&lt;=0 直切。落定后按模式收尾。
+        /// symmetric=true 用对称曲线（窗口展开：快起慢收会让顶边上移抢在高度增长前面，
+        /// 看着像「先整体上移、再向下长」，验收反馈已确认）。</summary>
+        private void AnimateWindowBounds(Rect to, double ms, bool symmetric)
         {
-            if (ms <= 0) ms = 180;
-            var from = new[] { _window.Left, _window.Top, _window.ActualWidth, _window.ActualHeight };
-            var targets = new[] { to.Left, to.Top, to.Width, to.Height };
-            for (var i = 0; i < BoundsProps.Length; i++)
-                if (double.IsNaN(from[i]) || double.IsNaN(targets[i]))
-                {
-                    Logger.Error("animate bounds has NaN, abort (index=" + i + ")"); // 防御：NaN 直传 BeginAnimation 会崩进程
-                    SnapRestoreBounds();
-                    return;
-                }
-            var duration = TimeSpan.FromMilliseconds(ms);
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            var remaining = BoundsProps.Length;
-            for (var i = 0; i < BoundsProps.Length; i++)
+            StopBoundsTween();
+            var from = new Rect(_window.Left, _window.Top, _window.ActualWidth, _window.ActualHeight);
+            if (HasNaN(from) || HasNaN(to))
             {
-                var prop = BoundsProps[i];
-                var anim = new DoubleAnimation(from[i], targets[i], duration) { EasingFunction = ease };
-                anim.Completed += (sender, eventArgs) =>
-                {
-                    if (--remaining == 0)
-                    {
-                        if (_toolSizeMode)
-                        {
-                            // 进入动画落定：Win32 级钉住目标高（MinHeight 经 WM_GETMINMAXINFO 钳制一切 SetWindowPos）。
-                            // 实测 SizeToContent 切 Manual 后内容首次挂载仍可能异步把窗口压回内容自然高（竞态，
-                            // 藏窗→再呼出循环下约半数触发），托管层显式 Height 都拦不住，只有 MinHeight 拦得住。
-                            // 不能在动画开始就设：会钳掉中间帧，增长动画直接跳变。
-                            _window.MinHeight = to.Height;
-                        }
-                        else
-                        {
-                            // 退出动画结束：恢复内容自适应高度（列表/工具视图的高度仍走 SizeToContent）
-                            _window.SizeToContent = SizeToContent.Height;
-                            _window.Height = double.NaN;
-                        }
-                    }
-                };
-                _window.BeginAnimation(prop, anim);
+                Logger.Error("animate bounds has NaN, abort"); // 防御：NaN 传进布局会把窗口撑到无穷
+                SnapRestoreBounds();
+                return;
             }
+            if (ms <= 0)
+            {
+                // 简洁模式 / 系统关闭「显示动画」：直切，收尾逻辑照走（工具模式仍要钉住高度）
+                ApplyBounds(to);
+                OnBoundsSettled(to);
+                return;
+            }
+            var hwnd = new WindowInteropHelper(_window).Handle;
+            NativeMethods.NativeRect phys;
+            if (hwnd == IntPtr.Zero || !NativeMethods.GetWindowRect(hwnd, out phys) || from.Width <= 0 || from.Height <= 0)
+            {
+                ApplyBounds(to); // 拿不到真实窗口：直切，别让工具视图卡在半截几何
+                OnBoundsSettled(to);
+                return;
+            }
+            // DIP → 物理的比值取自「窗口物理尺寸 / 托管 DIP 尺寸」。补间期间窗口不换屏，比值恒定，
+            // 不用去问 GetDpiForMonitor（混合 DPI 下按屏取值反而容易和 WPF 的 DIP 空间对不上）。
+            var sx = (phys.Right - phys.Left) / from.Width;
+            var sy = (phys.Bottom - phys.Top) / from.Height;
+            _boundsFromPhys = phys;
+            _boundsToPhys = new NativeMethods.NativeRect
+            {
+                Left = phys.Left + (int)Math.Round((to.X - from.X) * sx),
+                Top = phys.Top + (int)Math.Round((to.Y - from.Y) * sy),
+                Right = phys.Left + (int)Math.Round((to.X - from.X + to.Width) * sx),
+                Bottom = phys.Top + (int)Math.Round((to.Y - from.Y + to.Height) * sy)
+            };
+            _boundsFromDip = from;
+            _boundsTo = to;
+            _boundsLastDip = from;
+            _boundsMs = ms;
+            _boundsSymmetric = symmetric;
+            _boundsClock = Stopwatch.StartNew();
+            _boundsLastStepMs = -1000; // 首帧必须立刻下发
+            _boundsTweening = true;
+            SuppressShadowForTween();
+            StartRenderHeartbeat(ms);
+            System.Windows.Media.CompositionTarget.Rendering += OnBoundsRenderFrame;
+            // 兜底驱动：只改原生窗口尺寸时，WPF 判定「没有内容要重绘」→ Rendering 事件不再逐帧触发，
+            // 补间会卡在第一帧（实测 60ms 后窗口纹丝不动）。DispatcherTimer 在 DPI 缩放下可能 40ms 一拍，
+            // 但足以让步进继续；两个驱动取先到者，同一帧重复 SetWindowPos 同值无害。
+            if (_boundsTimer == null)
+            {
+                _boundsTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
+                _boundsTimer.Tick += delegate { StepBounds(); };
+            }
+            _boundsTimer.Start();
+        }
+
+        private System.Windows.Threading.DispatcherTimer _boundsTimer;
+
+        private void OnBoundsRenderFrame(object sender, EventArgs e)
+        {
+            StepBounds();
+        }
+
+        /// <summary>补间步进（两条驱动共用，幂等）。</summary>
+        private void StepBounds()
+        {
+            if (!_boundsTweening) return;
+            var elapsed = _boundsClock.ElapsedMilliseconds;
+            // 节流：同一时刻只允许一次 SetWindowPos。
+            // `CompositionTarget.Rendering` 与 15ms 的 DispatcherTimer 是两条驱动，再加上 SetWindowPos
+            // 自身会强制整窗重新合成 → 又触发 Rendering，形成自激：实测每 3~4ms 就下发一次
+            // （600 帧/秒级的整窗重合成，200% DPI 下把 UI 线程吃满）。代价不只是白烧 CPU——
+            // 同期挂着的 WPF 动画（进组 / 退组的 48 DIP 横移）时钟被饿住，位移**冻结在起点 190ms
+            // 然后一帧跳到终点**，观感就是「横移卡顿」（2026-12-03 逐帧取证：帧间隔 3~4ms、
+            // 位移全程 48.0 不动，节流到 10ms 后立刻恢复 48→37→20→9.5→6→1.8→0 的逐帧推进）。
+            // 末帧不受节流限制：p 到 1 仍要写终值。
+            if (elapsed - _boundsLastStepMs < BoundsStepMinMs && elapsed < (long)_boundsMs) return;
+            _boundsLastStepMs = elapsed;
+            var p = elapsed / _boundsMs;
+            if (p >= 1.0) p = 1.0;
+            var k = (_boundsSymmetric ? MotionFx.SymEase : MotionFx.Ease).Ease(p);
+            var x = Lerp(_boundsFromPhys.Left, _boundsToPhys.Left, k);
+            var y = Lerp(_boundsFromPhys.Top, _boundsToPhys.Top, k);
+            var w = Lerp(_boundsFromPhys.Right, _boundsToPhys.Right, k) - x;
+            var h = Lerp(_boundsFromPhys.Bottom, _boundsToPhys.Bottom, k) - y;
+            var hwnd = new WindowInteropHelper(_window).Handle;
+            if (hwnd != IntPtr.Zero)
+                NativeMethods.SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder);
+            // 托管层只记账（不写 Window 属性，免得触发 WPF 那套「只吃一轴」的尺寸应用）：落定 / 打断时用
+            _boundsLastDip = new Rect(
+                Lerp(_boundsFromDip.X, _boundsTo.X, k),
+                Lerp(_boundsFromDip.Y, _boundsTo.Y, k),
+                Lerp(_boundsFromDip.Width, _boundsTo.Width, k),
+                Lerp(_boundsFromDip.Height, _boundsTo.Height, k));
+            if (p >= 1.0)
+            {
+                StopBoundsTween(false);
+                ApplyBounds(_boundsTo);
+                OnBoundsSettled(_boundsTo);
+            }
+        }
+
+        private static int Lerp(int from, int to, double k)
+        {
+            return (int)Math.Round(from + (to - from) * k);
+        }
+
+        private static double Lerp(double from, double to, double k)
+        {
+            return from + (to - from) * k;
+        }
+
+        /// <summary>停表。writeBack=true：把最后一帧几何写回托管层（被打断时用，正常落定自己会写终值）。</summary>
+        private void StopBoundsTween(bool writeBack)
+        {
+            if (!_boundsTweening) return;
+            _boundsTweening = false;
+            System.Windows.Media.CompositionTarget.Rendering -= OnBoundsRenderFrame;
+            if (_boundsTimer != null) _boundsTimer.Stop();
+            StopRenderHeartbeat();
+            RestoreShadowAfterTween();
+            if (writeBack) ApplyBounds(_boundsLastDip);
+        }
+
+        // ---- 补间期间的渲染心跳 ----
+        //
+        // 只改原生窗口尺寸时，WPF 认为「没有内容要重绘」→ CompositionTarget.Rendering 不再逐帧触发，
+        // 补间会卡在第一帧；DispatcherTimer 在 200% DPI 下只有 ~40ms 一拍（实测 60ms 才走 1~2 次），
+        // 一样不够。给它一个不可见的持续动画（位移 0→0.01px，永不到头）把渲染循环按住，
+        // Rendering 就恢复逐帧 —— 每帧只更新一次 GPU 变换，不触发内容重绘，成本可忽略。
+
+        private System.Windows.Media.TranslateTransform _heartbeat;
+
+        private void StartRenderHeartbeat(double ms)
+        {
+            var fe = _window != null ? _window.Content as FrameworkElement : null;
+            if (fe == null) return;
+            var tg = fe.RenderTransform as System.Windows.Media.TranslateTransform;
+            if (tg == null)
+            {
+                tg = new System.Windows.Media.TranslateTransform();
+                fe.RenderTransform = tg;
+            }
+            _heartbeat = tg;
+            var anim = new DoubleAnimation(0, 0.01, TimeSpan.FromMilliseconds(Math.Max(1, ms)))
+            {
+                RepeatBehavior = RepeatBehavior.Forever
+            };
+            tg.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty, anim);
+        }
+
+        private void StopRenderHeartbeat()
+        {
+            if (_heartbeat == null) return;
+            _heartbeat.BeginAnimation(System.Windows.Media.TranslateTransform.XProperty, null);
+            _heartbeat.X = 0;
+            _heartbeat = null;
+        }
+
+        // ---- 补间期间的阴影抑制 ----
+        //
+        // 根 Border 挂着 DropShadowEffect：窗口每变一次尺寸，WPF 都要重绘整层阴影（200% DPI 下尤其贵），
+        // 15ms 的驱动节拍被拖成 30~50ms，补间看着就是「卡两下再跳完」。补间期间临时摘掉阴影，落定再挂回。
+
+        private FrameworkElement _shadowHost;
+        private System.Windows.Media.Effects.Effect _savedShadow;
+
+        private void SuppressShadowForTween()
+        {
+            if (_shadowHost != null) return;
+            _shadowHost = FindShadowHost(_window.Content as DependencyObject);
+            if (_shadowHost == null) return;
+            _savedShadow = _shadowHost.Effect;
+            _shadowHost.Effect = null;
+        }
+
+        private void RestoreShadowAfterTween()
+        {
+            if (_shadowHost == null) return;
+            _shadowHost.Effect = _savedShadow;
+            _shadowHost = null;
+            _savedShadow = null;
+        }
+
+        private static FrameworkElement FindShadowHost(DependencyObject root)
+        {
+            if (root == null) return null;
+            var fe = root as FrameworkElement;
+            if (fe != null && fe.Effect != null) return fe;
+            var count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (var i = 0; i < count; i++)
+            {
+                var found = FindShadowHost(System.Windows.Media.VisualTreeHelper.GetChild(root, i));
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private void StopBoundsTween()
+        {
+            StopBoundsTween(true);
+        }
+
+        /// <summary>四轴一起写本地值（同一 tick 内连续赋值，布局只跑一次，两轴都生效）。</summary>
+        private void ApplyBounds(Rect r)
+        {
+            _window.Left = r.X;
+            _window.Top = r.Y;
+            _window.Width = r.Width;
+            _window.Height = r.Height;
+        }
+
+        private static bool HasNaN(Rect r)
+        {
+            return double.IsNaN(r.X) || double.IsNaN(r.Y) || double.IsNaN(r.Width) || double.IsNaN(r.Height);
+        }
+
+        /// <summary>补间落定。工具模式：钉住目标高（MinHeight 经 WM_GETMINMAXINFO 钳制一切 SetWindowPos）。
+        /// 退出模式：交回 SizeToContent 自适应（列表/工具视图的高度仍由内容决定）。</summary>
+        private void OnBoundsSettled(Rect to)
+        {
+            if (_toolSizeMode)
+            {
+                // 不能在补间开始就设 MinHeight：会钳掉中间帧，增长动画直接跳变
+                _window.MinHeight = to.Height;
+                return;
+            }
+            // 交回 SizeToContent 之前先把「收缩后待清」的列表清掉：那一刻窗口按内容重量一次，
+            // 列表还挂着就会把窗口又撑回去（实测一帧回弹 = 退出时列表滞留一闪）。
+            if (_view != null) _view.CommitPendingCollapse();
+            _window.SizeToContent = SizeToContent.Height;
+            _window.Height = double.NaN;
+            AuditSummonHeight(); // 落定后复核：窗口高必须等于内容自然高
         }
 
         /// <summary>瞬间还原（无动画）：藏窗或窗口不可见时使用，保证位置记忆不被放大尺寸污染。</summary>
         private void SnapRestoreBounds()
         {
+            StopBoundsTween(); // 补间途中被打断（藏窗 / NaN 兜底）：就地停表，下面直接写终值
             foreach (var prop in BoundsProps) _window.BeginAnimation(prop, null);
             _window.MinHeight = 0; // 撤掉工具尺寸防线，否则启动器高度被钉死
             _window.Left = _toolRestoreBounds.Left;
@@ -1093,6 +1748,23 @@ namespace PyTools
         /// </summary>
         private void HideSummon(bool restoreFocus, Action afterHide)
         {
+            HideSummon(restoreFocus, afterHide, false);
+        }
+
+        /// <summary>
+        /// instant=true：跳过 100ms 淡出，直接隐藏后再执行 afterHide。
+        /// <para>
+        /// 🔴 **切到另一个窗口必须用 instant**（2026-12-07 逐帧实测）：淡出期间壳是半透明的，
+        /// 后台窗口的文字会透过壳显出来糊成一片（实测 151ms 那一帧：列表 + 后台文字重叠），
+        /// 紧接着壳消失、新窗口才出现 —— 用户看到的就是「设置窗打开时闪一下」。
+        /// 呼出壳淡出只对「收起回桌面」有意义，切窗口场景纯粹是负面。
+        /// </para>
+        /// </summary>
+        private void HideSummon(bool restoreFocus, Action afterHide, bool instant)
+        {
+            // 前台正在转交给独立窗口：此时壳是被新窗「顶掉」的，中途淡出会让后台窗口透出来
+            // 糊成一片，必须直切（与切窗口用 instant 同一条理由）。
+            if (_instantHideOnce) instant = true;
             if (afterHide != null) _afterHide = afterHide;
             if (!restoreFocus) _skipFocusRestoreOnce = true;
             if (_window == null || !_window.IsVisible)
@@ -1108,6 +1780,9 @@ namespace PyTools
             if (_hiding) return;
             var sw = Stopwatch.StartNew();
             _hiding = true;
+
+            // 高度过渡若正在跑（列表 0↔N）：先定格回自然高度，免得半截高度被位置记忆落盘
+            SnapWindowHeight();
 
             // 动作面板是独立 Popup HWND，不随主窗隐藏而消失，必须显式关（否则藏窗后面板残留屏幕）
             _view.ExitActionMode();
@@ -1125,7 +1800,7 @@ namespace PyTools
                 // 位置记忆（沿用 v1 的 windowBounds 键；2026-11-09 起同步写目标屏偏移）
                 SavePosition();
 
-            var ms = GetTokenDouble("Motion.HideMs");
+            var ms = instant ? 0 : GetTokenDouble("Motion.HideMs");
             if (ms > 0)
             {
                 // 淡出完成后才真正隐藏（BeginAnimation 不阻塞，直接 Hide 会让动画形同虚设）
@@ -1140,10 +1815,21 @@ namespace PyTools
         private void CompleteHide(Stopwatch sw)
         {
             _window.BeginAnimation(UIElement.OpacityProperty, null);
-            _window.Opacity = 1;
+            // 🔴 隐藏时把不透明度留在 0，不要复位成 1（2026-12-07 第十五轮逐帧实证）：
+            // DWM 会缓存窗口隐藏前的最后一张合成表面，下次 Show 时在 WPF 提交新帧之前先把它显示出来。
+            // 普通收起是淡出到 0 再隐藏，缓存表面是透明的，看不出问题；但 instant 隐藏（切设置窗 /
+            // 工作流编辑器）前 Opacity 仍是 1，缓存的就是**完全不透明的上一轮画面**——
+            // 用户下次呼出时先闪一帧「上次的搜索词 + 列表」，然后才变空。
+            // 归零后缓存表面透明，正好与 ShowShell 里的 Opacity=0 起淡入衔接。
+            _window.Opacity = 0;
+            UnparkRegion(); // 万一遮挡还没解除就收起（80ms 内按了 Esc），别把空区域留到下次呼出
             _window.Hide();
+            _hasHiddenOnce = true;
+            // 隐藏后才清列表 / 停延迟计时器：淡出途中清会让窗口突然缩高，隐藏后清则一帧都不落
+            _view.PrepareForHide();
             // 窗口已不可见，此刻瞬间还原尺寸模式（用户看不到缩放）
             if (_toolSizeMode) SnapRestoreBounds();
+            else NormalizeSummonGeometry(); // 收起后不留 Manual/固定高度，下次呼出从空态尺寸开始
             _hiding = false;
 
             // 焦点恢复（验证 + 重试 + 全程打点）
@@ -1191,8 +1877,54 @@ namespace PyTools
         private void EnsureOnScreen()
         {
             var hwnd = new WindowInteropHelper(_window).EnsureHandle();
+            if (hwnd == IntPtr.Zero) { EnsureOnScreenLegacy(); return; }
+            var p = ComputeSummonPlacement();
+            if (!p.Valid) { EnsureOnScreenLegacy(); return; }
+            PlacePhysical(hwnd, p.Left, p.Top, (int)Math.Round(p.Width));
+        }
+
+        /// <summary>
+        /// 呼出瞬间把窗口区域裁成空（什么都不画），首帧渲染完再恢复。
+        /// <para>
+        /// 为什么要这么做：Show() 到 WPF 提交首帧之间有几十毫秒，这期间屏幕上是 DWM 缓存的旧表面
+        /// （上一轮的搜索词 + 结果列表）。把窗口挪到屏幕外能遮住，但实测屏外渲染会被节流到 150ms 一帧；
+        /// 裁成空区域窗口仍在屏内，WPF 照常按帧渲染，用户却看不到任何东西。
+        /// </para>
+        /// </summary>
+        private void ParkRegion(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            var rgn = NativeMethods.CreateRectRgn(0, 0, 0, 0);
+            if (rgn == IntPtr.Zero) return;
+            if (NativeMethods.SetWindowRgn(hwnd, rgn, true) == 0) NativeMethods.DeleteObject(rgn); // 失败时区域没被接管
+            else _parkedRegion = true;
+        }
+
+        private void UnparkRegion()
+        {
+            if (!_parkedRegion || _window == null) return;
+            _parkedRegion = false;
+            var hwnd = new WindowInteropHelper(_window).Handle;
+            if (hwnd != IntPtr.Zero) NativeMethods.SetWindowRgn(hwnd, IntPtr.Zero, true);
+        }
+
+        private bool _parkedRegion;
+
+        /// <summary>壳被真正隐藏过（DWM 里因此留下了「上一次的表面」）。首次显示不必遮。</summary>
+        private bool _hasHiddenOnce;
+
+        /// <summary>呼出落位的目标矩形（物理像素，高度不管）。只做计算与打点，不动窗口。</summary>
+        private struct SummonPlacement
+        {
+            public double Left, Top, Width;
+            public bool Valid;
+        }
+
+        private SummonPlacement ComputeSummonPlacement()
+        {
+            var result = new SummonPlacement();
             var screen = ScreenLayout.CursorScreen();
-            if (hwnd == IntPtr.Zero || !screen.Available) { EnsureOnScreenLegacy(); return; }
+            if (!screen.Available) return result;
 
             var scale = screen.Scale > 0 ? screen.Scale : 1.0;
             var widthDip = _window.Width;
@@ -1229,12 +1961,16 @@ namespace PyTools
             }
 
             var clamped = ScreenLayout.ClampIntoWork(screen.Work, left, top, widthPx, 80 * scale, 120 * scale);
-            PlacePhysical(hwnd, clamped.Item1, clamped.Item2, widthPx);
+            result.Left = clamped.Item1;
+            result.Top = clamped.Item2;
+            result.Width = widthPx;
+            result.Valid = true;
             Logger.Info("summon place [" + source + "] key=" + screen.Key
                 + " work=" + (int)screen.Work.Left + "," + (int)screen.Work.Top
                 + " " + (int)screen.Work.Width + "x" + (int)screen.Work.Height
                 + " scale=" + scale.ToString("0.##")
                 + " -> " + (int)clamped.Item1 + "," + (int)clamped.Item2 + " w=" + widthPx);
+            return result;
         }
 
         /// <summary>取不到显示器信息时的兜底：旧虚拟桌面 DIP 口径（单屏场景等价）。</summary>
@@ -1714,6 +2450,13 @@ namespace PyTools
                     _view.EnterToolListMode(); // 工具列表模式（2026-11-06，v1 tools 命令同款）
                     return;
                 }
+                if (string.Equals(entry.CommandId, "settings", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 打字打开设置：**先把前台交给设置窗再藏壳**（顺序理由见 OpenSettingsByHandoff）
+                    Logger.Info("settings open from launcher");
+                    OpenSettingsByHandoff(null);
+                    return;
+                }
                 if (string.Equals(entry.CommandId, WorkflowCatalog.BrowseId, StringComparison.OrdinalIgnoreCase))
                 {
                     // 主搜索入口行：切到工作流清单态（首行是管理项，其余是可运行的流程）
@@ -1757,11 +2500,10 @@ namespace PyTools
                 else if (string.Equals(entry.CommandId, "format-clipboard", StringComparison.OrdinalIgnoreCase)) RunFormatClipboardAction();
                 else                 if (string.Equals(entry.CommandId, "workflow", StringComparison.OrdinalIgnoreCase))
                 {
-                    // 工作流管理入口（2026-11-25）：收起呼出窗，直达设置的「工作流」页，免去先开设置再点导航。
-                    // 必须走 afterHide：壳是 Topmost 前台，提前 Show 设置窗会被壳的隐藏压到后面（2026-11-27 用户反馈「设置窗跳到底层」，
-                    // 同 diff 实测坑）；restoreFocus=false 焦点转交给设置窗，不把呼出前窗口抢回前台（否则设置窗又被压后）。
-                    // afterHide 后前台已转移，OpenSettings 内部用一拍 Topmost 兜底强制露出（见 ForceFrontOnce）。
-                    HideSummon(false, () => OpenSettings("workflow"));
+                    // 工作流管理入口（2026-11-25）：直达设置的「工作流」页。
+                    // 2026-12-08 第二十四轮：改为「先转交前台、再藏壳」，与 settings 入口同一条路径
+                    // （原来先藏壳再开窗，中间 24ms 前台落在别的窗口上 = 标题栏闪一下）。
+                    OpenSettingsByHandoff("workflow");
                 }
                 return;
             }
@@ -1998,15 +2740,10 @@ namespace PyTools
             }
         }
 
+        /// <summary>动效令牌读取（统一走 MotionFx，取到 0 一律直切）。</summary>
         private static double GetTokenDouble(string key)
         {
-            object value;
-            if (Application.Current != null && Application.Current.Resources.Contains(key))
-            {
-                value = Application.Current.Resources[key];
-                if (value is double) return (double)value;
-            }
-            return 0;
+            return PyTools.Core.MotionFx.Ms(key);
         }
 
         // ---- 设置窗口（M2b，L10）----
@@ -2016,22 +2753,88 @@ namespace PyTools
         /// <summary>打开设置窗；page 非空时直达对应分类页（工作流搜索入口用）。</summary>
         private void OpenSettings(string page = null)
         {
-            if (_settingsWindow != null)
+            // 预热过的窗口 `_settingsWindow` 已非空但还没 Show，不能用「非空 = 已开着」判活
+            var w = EnsureSettingsWindow(page);
+            if (w.IsVisible)
             {
-                if (page != null) _settingsWindow.NavigateTo(page); // 已开着：切到目标页再激活
-                _settingsWindow.Activate();
-                ForceFrontOnce(_settingsWindow);
+                if (page != null) w.NavigateTo(page); // 已开着：切到目标页再激活
+                w.Activate();
+                ForceFrontOnce(w);
                 return;
             }
-            _settingsWindow = new SettingsWindow(_config, _index, ApplyHotkey, ApplyClipboardHotkey, ResetSummonPosition, page);
-            _settingsWindow.Closed += (sender, eventArgs) =>
+            w.Show();
+            w.Activate();
+            ForceFrontOnce(w);
+        }
+
+        /// <summary>
+        /// 从呼出壳**直接把前台交给设置窗**（`settings` / `workflow` 两条入口）。
+        /// <para>
+        /// 🔴 顺序绝不能是「先藏壳、再开窗」（2026-12-08 第二十四轮，用户报「打开设置窗前焦点在
+        /// 主搜索 / 上一个焦点窗口 / 设置窗之间跳，上一个窗口标题栏颜色闪」）：壳一 `Hide()`，
+        /// 前台立刻被系统交给下一个窗口 —— 逐 4ms 实测中间有 **24ms** 落在非目标窗口上
+        /// （由热键辅助窗接住；真机上就是上一个应用，它的标题栏先变活动色再变回去）。
+        /// 设置窗随后再抢回来，就是肉眼可见的**第二次**切换。
+        /// </para>
+        /// <para>
+        /// 正确顺序：壳仍持有前台时先 `Show()` + `Activate()` 设置窗 —— 本进程此刻持有前台权限，
+        /// 系统必然允许（不需要 `ForceFrontOnce` 那条 Topmost 兜底）；随后再藏壳，壳此时已不是
+        /// 前台，藏它不引发任何转移。全程只有一次切换，且只发生在壳与新窗之间。
+        /// </para>
+        /// <para>
+        /// 期间 `_instantHideOnce` 让壳的收起一律直切：壳是被新窗顶掉的，淡出会让后台内容
+        /// 透过半透明的壳糊在新窗上。
+        /// </para>
+        /// </summary>
+        private void OpenSettingsByHandoff(string page)
+        {
+            var w = EnsureSettingsWindow(page);
+            _instantHideOnce = true;
+            try
+            {
+                if (w.IsVisible)
+                {
+                    if (page != null) w.NavigateTo(page);
+                }
+                else
+                {
+                    w.Show();
+                }
+                w.Activate();
+                // 兜底：正常路径这里必然已拿到前台（壳仍持有前台，本进程就是前台）。
+                // 万一没拿到（时序异常 / 焦点被别的程序抢走），才用一拍 Topmost 强露；
+                // 常态下不做，免得白白翻一次 z 序。
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(w).Handle;
+                if (hwnd == IntPtr.Zero || NativeMethods.GetForegroundWindow() != hwnd)
+                    ForceFrontOnce(w);
+            }
+            finally
+            {
+                // 壳可能已被 Deactivated 那条路径收起；这里幂等兜底（--debug 不走 Deactivated 分支）
+                HideSummon(false, null, instant: true);
+                _instantHideOnce = false;
+            }
+        }
+
+        /// <summary>
+        /// 构造设置窗并提前建 HWND（**不显示**）。切窗口场景在隐藏呼出壳之前预热，
+        /// 把构造 + 建窗口的成本挪到壳还可见的时候——否则「壳已消失 → 设置窗才 Show」之间
+        /// 会留 40~60ms 的纯后台空档（2026-12-07 逐帧实测：126ms 那一帧只有后台窗口）。
+        /// </summary>
+        private SettingsWindow EnsureSettingsWindow(string page)
+        {
+            if (_settingsWindow != null) return _settingsWindow;
+            var w = new SettingsWindow(_config, _index, ApplyHotkey, ApplyClipboardHotkey, ResetSummonPosition, page);
+            w.Closed += (sender, eventArgs) =>
             {
                 _settingsWindow = null;
                 ReloadWorkflows(); // 工作流编辑器改动即时落盘：关窗后重载搜索清单缓存
             };
-            _settingsWindow.Show();
-            _settingsWindow.Activate();
-            ForceFrontOnce(_settingsWindow);
+            _settingsWindow = w;
+            // ⚠ 不要在这里 EnsureHandle()：提前建 HWND 会让随后的 Show()+Activate() 抛
+            // 「显示 Window 之前，无法调用 DragMove 或 Activate」（2026-12-07 实测）。
+            // 开销大头是构造（构建全部导航页控件），建 HWND 只有几毫秒，不值得为它换这个坑。
+            return w;
         }
 
         /// <summary>
