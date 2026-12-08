@@ -3436,6 +3436,9 @@ DPI 100/125/150 与副屏两项无环境，挂起（不阻塞发布）。
 - 产物 `dist/PyTools-2.6.0-win64.zip`（331047 B，ProductVersion 2.6.0）。
 - 发布说明 `dist/release-notes-2.6.0.md`（Release 口径）、`docs/release-notes.md`（内部摘要）。
 - squash：`git reset --soft v2.5.0` → 单提交（32 文件 +5865/−366，含本节收尾记录），本地 tag `v2.6.0` 指向它。
-- ⚠️ 远端 tag 占用未确认：`git ls-remote` 报 `schannel: SSL/TLS handshake failed`（对照查 v2.5.0 同样失败）。
-  按约定不得当「未占用」，**发布前必须重试到拿真实结果**。
-- 状态：待用户说「可以发布」。
+- 发布（2026-12-08 11:00）：`ls-remote` 复查拿到真实结果（对照能看到 `v2.4.0`/`v2.4.1`/`v2.5.0`），远端无
+  `v2.6.0` → 推 tag 成功。远端 `main` 停在 `ef4b236`（squash 前的 2.5.0 状态标注，内容已并入本提交，
+  该文件相对它 +1793/−0）→ `--force-with-lease=main:ef4b236` 对齐到 `6e11da7`。
+- GitHub Release `v2.6.0` 建成并核实：非 draft / 非 prerelease、附件 `PyTools-2.6.0-win64.zip`（331047 B）
+  state=uploaded、正文与 `dist/release-notes-2.6.0.md` 逐字一致（1195 字）。
+- **状态：已发布** https://github.com/gdtdpt/PyTools/releases/tag/v2.6.0
