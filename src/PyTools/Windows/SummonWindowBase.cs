@@ -19,7 +19,8 @@ namespace PyTools.Windows
             ShowInTaskbar = false;
             Topmost = true;
             ShowActivated = false;
-            // 动态高度（M2a）：空查询只有搜索框，有结果向下展开（顶边锚定），宽度仍由 App 按记忆设定
+            // 动态高度（M2a）：空查询只有搜索框，有结果向下展开（顶边锚定）；
+            // 宽度由 App 每次呼出按屏计算（2026-12-15：clamp(工作区DIP宽×0.40, 480, 900)，无位置记忆）
             SizeToContent = SizeToContent.Height;
             PreviewKeyDown += OnPreviewKeyDown;
         }

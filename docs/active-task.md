@@ -93,6 +93,8 @@
 
 ## 呼出窗跟随鼠标所在屏（2026-11-09 定案，11-10 物理像素，11-13 每屏独立记忆 + DPI 尺寸钉回，11-17 双屏真机验证通过）
 
+> ⚠️ **2026-12-15 起本节「每屏位置记忆 + 固定 640 DIP 宽」已被文末「呼出窗几何：全计算、不可调」一节取代（仅决策、代码未动）**：位置记忆整体取消、宽度改 `clamp(工作区DIP宽×0.40, 480, 900)`。下文作为历史实现参考保留；选屏依据 = 鼠标位置一条仍然有效。
+
 拍板：选屏依据 = **鼠标位置**（用户确认）；不加设置项。
 
 **跨屏 DPI 尺寸重排钉回（2026-11-13 rc10，真机反馈：双屏 100% 小屏上搜索栏变得很小且不居中，200% 大屏正常）**：根因是呼出落位**预先按目标屏 DPI 折算好尺寸**再 `SetWindowPos`，而窗口挪到目标屏的瞬间 Windows 发 `WM_DPICHANGED`，WPF 照单全收**系统建议矩形**——建议矩形按「新旧 DPI 比」缩放**当前**尺寸，等于把已折算好的尺寸又缩了一次（200% 主屏 → 100% 副屏 ×96/192 = ×0.5，640px 变 320px）；原两拍校正只钉位置（`SWP_NOSIZE`）从不钉尺寸 → 窗口永久停在 320px，而位置按 640px 宽度居中 → 「很小 + 不居中」。大屏是主屏（200%），呼出时 DPI 不切换，故不触发。修法（三件套）：① 落位改**先挪位置**（DPI 随移动先切过去）**再设尺寸**；② 落位后两拍把期望矩形**连尺寸一起钉回**（`ReapplyPlacedRect`，宽度差 >1px 记 `place rescale corrected` 日志）；③ `_window.DpiChanged` 钩子在任意时刻 DPI 变更后补一拍钉回。宽高沿用当前实际值，高度仍交给 SizeToContent。
@@ -3442,3 +3444,79 @@ DPI 100/125/150 与副屏两项无环境，挂起（不阻塞发布）。
 - GitHub Release `v2.6.0` 建成并核实：非 draft / 非 prerelease、附件 `PyTools-2.6.0-win64.zip`（331047 B）
   state=uploaded、正文与 `dist/release-notes-2.6.0.md` 逐字一致（1195 字）。
 - **状态：已发布** https://github.com/gdtdpt/PyTools/releases/tag/v2.6.0
+
+---
+
+# 呼出窗几何：全计算、不可调（2026-12-15 设计决策，仅记文档，代码未动）
+
+**触发**：用户远程桌面环境分辨率经常变化，且每次连上会 SetDPI 到 100%。现象——呼出窗位置和大小一旦固定，要等下次启动或其他条件才回中央。经多轮讨论定案：**取消位置记忆；宽度与工具尺寸都按当前屏实时计算；用户不可调**。这是比「A 改记忆键含 DPI」「B 显示变化即时重排」更彻底的方案——直接把记忆机制整个拆掉。
+
+## 讨论中澄清的关键事实（决定取舍）
+
+1. **位置记忆记的不是用户拖的位置**：主呼出窗两个壳的拖动入口全禁（`SummonWindowBase` 为 `ResizeMode=NoResize`；不透明壳 `WindowChrome` 的 `CaptionHeight=0`/`ResizeBorderThickness=0`；两壳与 `SummonView` 无任何 `DragMove`）。`SavePosition` 在收起时把程序自己算完落位的矩形折成 DIP 偏移写回——记忆唯一作用是「复现上次算出的位置」。有 `DragMove` 的只有收藏夹配置窗 / 工作流运行窗（独立窗，另一套体系，不在本次范围）。⇒ **取消记忆不剥夺任何真实存在的手动摆位能力**。
+2. **宽度是「计算」的，但基准是固定 640 DIP**：`AppConfig.BoundsWidth=640`（DIP，设置窗无 UI 可调）→ `_window.Width=640`（App.xaml.cs:224）→ 落位 `widthPx=round(640×屏Scale)`（App.xaml.cs:1932）→ `SetWindowPos` 物理宽；manifest 声明 `PerMonitorV2`。DPI 变化时物理像素变、文字同步缩放，**DIP 观感一致**；但不同物理分辨率（同为 100%）下占屏比例差一大截——这才是「不同屏看到不同大小」的根因（远程桌面切分辨率必现）。
+3. **越界阈值抓不住「错但没出界」**：现状判据 `left<Work.Left || left+widthPx>Work.Right+1`（1948 行）只判水平、左 0 容差、右 +1px、垂直不判。SetDPI 变小 → 旧偏移×新 Scale 往左上缩、仍在界内 → 不触发、日志记 `[memory]`，位置错的却回不了默认。靠调阈值只能碰运气覆盖一半——这是取消记忆（让失配根本不发生）的理由。
+4. **「观感相似」有三种定义，用户选「占屏比例恒定」**：A DIP 恒定（现状，只解决 DPI 不解决分辨率）；B 物理像素恒定（高 DPI 屏挤爆，否）；C 占屏比例恒定（工作区宽×比例+clamp，✓）。
+
+## 决策
+
+统一公式（`workDipW = screen.Work.Width / scale`，即工作区 DIP 宽）：
+```
+widthDip = clamp(workDipW × 0.40, 480, 900)
+widthPx  = round(widthDip × scale)
+```
+- **0.40** = 现状实际占比中值（1920@100%≈33%、2880@200%≈47%）
+- **[480, 900] DIP** 保护带：窄屏不挤爆、宽屏不铺满；触限时占比略偏 40% 是刻意让位可读性
+- 用**工作区宽**（排除任务栏）而非整屏，比例才贴合「看起来占多大」
+- **位置**：取消 `summonOffsets` 记忆，每次呼出走默认位（水平居中 + 垂直上 1/3）+ `ClampIntoWork` 兜底
+- **工具尺寸**：cron/regex/naming/translate 的 `target` 套同一 clamp，保证放大态观感与主搜索一致
+
+算例：
+
+| 屏 | workDipW | widthDip | 物理宽 | 实占 |
+|---|---|---|---|---|
+| 1366×768 @100% | 1366 | 546 | 546px | 40% |
+| 2560×1440 @100% | 2560 | 900(上限) | 900px | 35% |
+| 2880×1800 @200% | 1368 | 547 | 1094px | 40% |
+| 1024×768 @100% | 1024 | 480(下限) | 480px | 47% |
+
+## 作废的中间方案（本次讨论提出但未采纳）
+
+- **A**：记忆键改 `设备@工作区@DPI`、ver 进位 4 → 被「取消记忆」取代，不再需要
+- **B**：订阅 `DisplaySettingsChanged`/`WM_DISPLAYCHANGE` 即时重排 → 同上，冷呼出每次算已足够
+- **DPI 进 key**：根因是记忆命中旧偏移；取消记忆后此问题不存在
+
+## 实施记录（2026-12-15 已实施，selftest 153 全过，未提交）
+
+| 文件 | 实际改动 |
+|---|---|
+| `Core/ScreenLayout.cs` | +`SummonWidthDip(workDipWidth)` 纯函数：`clamp(workDipW×0.40, 480, 900)`，无效输入回退 640 |
+| `App.xaml.cs` | `ComputeSummonPlacement` 删记忆/越界分支（source 只剩 `[computed]`）；宽度按屏算；`EnsureOnScreen` 落位前同步 `_window.Width = WidthDip`（新增字段）；`CaptureRestoreBounds` 删偏移/旧坐标分支；`EnsureOnScreenLegacy` 不再读 windowBounds；删 `SavePosition`/`SaveRestorePosition`/`SavePositionFromDip` 及收起/退出两处调用；删 `ResetSummonPosition`；启动宽度改 640 占位 |
+| `Core/AppConfig.cs` | 删 `BoundsX/Y/Width/Height`、`_summonOffsets`、`SummonOffsetVersion`、`SaveBounds`、`ResetBounds`、`TryGetSummonOffset`、`SaveSummonOffset`、`SummonOffsetCount`、`LoadSummonOffsets`；`MapFromRaw` Load 即物理清理 5 个退休键（windowBounds / v2.summonOffsets / OffsetX/Y / OffsetVer）；`WriteBack` 删偏移落盘块 |
+| `Windows/SettingsWindow` | xaml 删「呼出位置」行；.cs 删 `_positionResetter` 字段、构造参数、`OnResetPosition`（构造签名 5 参→4 参） |
+| `Core/SelfTest.cs` | 删 2 条记忆用例（按屏独立记忆 / 旧版全局偏移作废）；「每屏记忆键」改名「屏身份键（日志诊断用）」保留；+2 条：「SummonWidthDip 占屏比例 + 保护带」（1366→546.4 / 2560→900 / 1024→480 / NaN→640）、「位置记忆退休：旧键 Load 即作废、写回物理清理」；未知键保留用例改用 `Save()` 触发 |
+
+**实施时微调（对上文决策的一处修正）**：工具固定尺寸（cron 760×560 / regex 860×620 / translate 900×620 / naming 780×560）**不套 0.40 公式**——四个工具宽度本来就全部落在 [480, 900] 保护带内（translate 正好顶上限），硬套比例会压坏已验收的工具布局。改为保留设计值 + `TargetRectFor` 现有 `Math.Min(target, 工作区)` 防溢出钳制，同样是「按屏算、不可调」。
+
+**构建验证**：Debug 构建一次通过（834 KB）；`--selftest` **153 全过**（exit=0，总数与改动前持平：删 2 加 2）。实机 UI 冒烟未做（本机 v1 在跑，抢热键/单实例冲突）——留给实机验收。
+
+**状态：真机验收通过（用户 2026-12-16「感觉没有问题，先按这个发布一个版本」）；Debug 包测试通过后 Release 重建 + selftest 153 全过，进位 2.6.1 待发布。**
+
+验收（实机，用户执行）：
+1. 不同分辨率/缩放屏依次呼出：搜索框占屏比例一致（0.40，触保护带时略偏），日志 `summon place [computed]` 且 w 随屏变
+2. 远程桌面连上 → SetDPI 到 100% → 呼出：位置大小直接正确、无「卡住等下次」
+3. cron/regex/translate/naming 放大态在两种屏上观感正常、无裁切（工具宽度沿用设计值未动）
+4. 旧 config.json 里的 windowBounds / v2.summonOffsets 键在任一次写回后消失（作废清理）
+5. 设置窗「常规」页不再有「呼出位置」行
+6. 主窗仍不可拖动、不可缩放（符合「不可调」）
+
+**用户结论（2026-12-16）**：上述实机验收「感觉没有问题」，同意按此发布一个版本。
+
+## 发布准备（2026-12-16，已就绪待用户确认 push / Release）
+
+- **版本进位**：`AssemblyInfo.AssemblyInformationalVersion` 2.6.0 → **2.6.1**；远端 tag 复查拿到真实结果（对照可见已知 `v2.6.0` = `6e11da7`），远端无 `v2.6.1`，号未占用。
+- **构建**：`tools/build.ps1 -Configuration Release` → `bin/Release/PyTools.exe` 749568 B（Debug 包 854528 B 供用户实机测试，Release 另重建验证）；Release selftest **153 全过**（exit=0）。
+- **产物**：`dist/PyTools-2.6.1-win64.zip`（单 exe，329058 B，内含 `PyTools.exe` 749568 B）。
+- **发布说明**：正文 `dist/release-notes-2.6.1.md`（按 `docs/release-template.md`，无部署环境细节）；摘要并入 `docs/release-notes.md` 头部 2.6.1 节。
+- **提交**：单 commit（只含本次呼出窗几何改动 + 版本进位 + 文档），本地 tag `v2.6.1` 指向它。工作区另有 `docs/research-tools3000.md`、`docs/v2-plan.md` 与两个未跟踪 research 文件是更早会话遗留，未纳入本次提交。
+- **状态：提交 + 本地 tag + 产物 + 发布说明已备齐；未 push、未建 GitHub Release，等用户确认。** 用户确认后按其手动执行的 push 命令推 `main` + `v2.6.1`，再由 agent 建 Release 并核实附件字节数，最后回填本节为「已发布」。

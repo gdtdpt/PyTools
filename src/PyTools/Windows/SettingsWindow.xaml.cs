@@ -32,7 +32,6 @@ namespace PyTools.Windows
         private readonly AppIndex _index;
         private readonly Func<string, string> _hotkeyApplier;                  // 主热键：null=成功，否则错误文案
         private readonly Func<string, bool, string> _clipboardHotkeyApplier;   // 剪贴板热键（key, enabled）
-        private readonly Func<string> _positionResetter;                       // 恢复默认呼出位置：null=成功，否则错误文案
 
         private bool _loaded;          // Loaded 之前不响应控件事件
         private TextBox _captureBox;   // 正在捕获的输入框（null = 未在捕获）
@@ -56,7 +55,7 @@ namespace PyTools.Windows
         private int _aiFetchSeq;
 
         public SettingsWindow(AppConfig config, AppIndex index, Func<string, string> hotkeyApplier,
-            Func<string, bool, string> clipboardHotkeyApplier, Func<string> positionResetter, string initialPage = null)
+            Func<string, bool, string> clipboardHotkeyApplier, string initialPage = null)
         {
             InitializeComponent();
             // 窗口为定高布局（分栏后内容分页显示），仍按工作区封顶，兼顾小屏/缩放
@@ -65,7 +64,6 @@ namespace PyTools.Windows
             _index = index;
             _hotkeyApplier = hotkeyApplier;
             _clipboardHotkeyApplier = clipboardHotkeyApplier;
-            _positionResetter = positionResetter;
             _initialPage = initialPage; // 工作流搜索入口直达用；Loaded 刷新完后切换
             SourceInitialized += (s, e) => { SetDarkTitleBar(); ApplyPreFrameBackground(); CloakForFirstFrame(); };
             // 首帧内容已提交 → 解除遮挡。
@@ -562,16 +560,8 @@ namespace PyTools.Windows
             _config.Save();
         }
 
-        // ---- 呼出位置 ----
-
-        private void OnResetPosition(object sender, RoutedEventArgs e)
-        {
-            if (!_loaded) return;
-            var error = _positionResetter != null ? _positionResetter() : "功能不可用";
-            SetHint(PositionHint, error ?? "已恢复默认位置，下次呼出生效");
-        }
-
         // ---- 翻页步长 ----
+        // （「呼出位置」设置行已随位置记忆退休删除，2026-12-15：几何每次按屏计算，无记忆可清。）
 
         private void OnPageStepKeyDown(object sender, KeyEventArgs e)
         {

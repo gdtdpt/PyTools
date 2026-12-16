@@ -221,7 +221,7 @@ namespace PyTools
                 _tray.BubbleClicked += WorkflowRunWindow.RevealBackgrounded;
 
                 _window = _config.LiteMode ? (SummonWindowBase)new SummonOpaqueWindow() : new SummonWindow();
-                _window.Width = _config.BoundsWidth; // 高度交给 SizeToContent（空态仅搜索框）
+                _window.Width = 640; // 初始占位；每次呼出按屏重算（2026-12-15：clamp(工作区DIP宽×0.40, 480, 900)，高度交给 SizeToContent）
                 _window.DpiChanged += delegate
                 {
                     // 跨屏/改缩放导致 DPI 变化：WPF 会按系统建议矩形（比例 = 新旧 DPI 比）重排窗口，
@@ -1398,35 +1398,26 @@ namespace PyTools
         }
 
         /// <summary>还原点捕获：窗口已显示用实值；未显示时 Left/Top 为 NaN（实测踩过：NaN 进 BeginAnimation 直接 ArgumentException），
-        /// 按 config + EnsureOnScreen 同口径取默认列表位。</summary>
+        /// 按默认落位同口径取列表位（2026-12-15 取消位置记忆：宽度按屏算、位置走默认）。</summary>
         private Rect CaptureRestoreBounds(bool windowVisible)
         {
             var width = _window.ActualWidth;
             if (windowVisible && !double.IsNaN(_window.Left) && !double.IsNaN(_window.Top) && width > 0)
                 return new Rect(_window.Left, _window.Top, width, _window.ActualHeight);
 
-            width = _config.BoundsWidth;
-            if (double.IsNaN(width) || width <= 0) width = 640;
             var screen = ScreenLayout.CursorScreen();
             var dipWork = ScreenLayout.WorkAreaDip(screen);
+            width = ScreenLayout.SummonWidthDip(dipWork.IsEmpty ? double.NaN : dipWork.Width);
             double left, top;
-            double offsetX, offsetY;
-            if (!dipWork.IsEmpty && _config.TryGetSummonOffset(screen.Key, out offsetX, out offsetY))
-            {
-                left = dipWork.Left + offsetX;
-                top = dipWork.Top + offsetY;
-            }
-            else if (!dipWork.IsEmpty)
+            if (!dipWork.IsEmpty)
             {
                 left = dipWork.Left + (dipWork.Width - width) / 2.0;
                 top = dipWork.Top + dipWork.Height / 3.0;
             }
             else
             {
-                left = _config.BoundsX;
-                top = _config.BoundsY;
-                if (double.IsNaN(left)) left = (SystemParameters.WorkArea.Width - width) / 2 + SystemParameters.VirtualScreenLeft;
-                if (double.IsNaN(top)) top = SystemParameters.WorkArea.Height / 3 + SystemParameters.VirtualScreenTop;
+                left = SystemParameters.WorkArea.Width / 2.0 - width / 2.0 + SystemParameters.VirtualScreenLeft;
+                top = SystemParameters.WorkArea.Height / 3.0 + SystemParameters.VirtualScreenTop;
             }
             return new Rect(left, top, width, 420); // 高度是过渡估计值，退出动画完成后 SizeToContent 接管
         }
@@ -1793,12 +1784,9 @@ namespace PyTools
             _regexView.ExitActionMode();
 
             // 工具尺寸模式下藏窗：不当场还原（760×560 瞬缩 640×420 的跳变会被看见）——
-            // 保持原样淡出，Hide 之后再瞬间还原（CompleteHide）；落盘直接用还原点
-            if (_toolSizeMode)
-                SaveRestorePosition();
-            else
-                // 位置记忆（沿用 v1 的 windowBounds 键；2026-11-09 起同步写目标屏偏移）
-                SavePosition();
+            // 保持原样淡出，Hide 之后再瞬间还原（CompleteHide）。
+            // 2026-12-15 取消位置记忆：收起不再落盘任何位置（SavePosition 退休）。
+            // （工具模式还原点 _toolRestoreBounds 仍在内存里，供退出动画用，不落盘。）
 
             var ms = instant ? 0 : GetTokenDouble("Motion.HideMs");
             if (ms > 0)
@@ -1864,15 +1852,10 @@ namespace PyTools
         }
 
         /// <summary>
-        /// 呼出定位（2026-11-09 改造：跟随鼠标所在屏）。
-        /// 新配置：目标屏 = 鼠标所在屏，位置 = 该屏工作区原点 + 记忆偏移（v2.summonOffsetX/Y，DIP）；
-        /// 旧配置（偏移字段为 NaN，尚未迁移）：按旧绝对坐标口径定位一次，首次 SavePosition 即写入偏移字段，
-        /// 之后开始跟随。两种口径最终都钳进目标屏工作区（收窄到单屏，窗口不再骑缝虚拟桌面）。
-        /// </summary>
-        /// <summary>
-        /// 呼出落位（2026-11-10 全程物理像素）：鼠标所在屏工作区 + 记忆偏移（DIP × 目标屏 Scale）→ SetWindowPos 直接落位。
-        /// 不能用 WPF 的 Left/Top：它按「窗口当前所在屏」的 DPI 折算，跨屏 DPI 切换时一定偏
-        /// （混合 DPI 下表现为高分辨率屏跑左下角、低分辨率屏整窗看不见）。
+        /// 呼出落位（2026-12-15 全计算、不可调）：目标屏 = 鼠标所在屏；宽度 = clamp(工作区DIP宽×0.40, 480, 900)；
+        /// 位置 = 默认位（水平居中 + 垂直上 1/3）。位置记忆与 windowBounds 均已退休，每次呼出现算。
+        /// 不能用 WPF 的 Left/Top 定位：它按「窗口当前所在屏」的 DPI 折算，跨屏 DPI 切换时一定偏
+        /// （混合 DPI 下表现为高分辨率屏跑左下角、低分辨率屏整窗看不见），全程物理像素。
         /// </summary>
         private void EnsureOnScreen()
         {
@@ -1880,6 +1863,9 @@ namespace PyTools
             if (hwnd == IntPtr.Zero) { EnsureOnScreenLegacy(); return; }
             var p = ComputeSummonPlacement();
             if (!p.Valid) { EnsureOnScreenLegacy(); return; }
+            // 宽度同步回 WPF 布局（物理宽按新屏 DPI 折算回 DIP 必须与此一致，否则内容布局与窗口实际宽错位）；
+            // 先设 DIP 宽再 SetWindowPos 物理宽，两拍钉回兜住 DPI 重排。
+            _window.Width = p.WidthDip;
             PlacePhysical(hwnd, p.Left, p.Top, (int)Math.Round(p.Width));
         }
 
@@ -1916,7 +1902,7 @@ namespace PyTools
         /// <summary>呼出落位的目标矩形（物理像素，高度不管）。只做计算与打点，不动窗口。</summary>
         private struct SummonPlacement
         {
-            public double Left, Top, Width;
+            public double Left, Top, Width, WidthDip;
             public bool Valid;
         }
 
@@ -1927,45 +1913,22 @@ namespace PyTools
             if (!screen.Available) return result;
 
             var scale = screen.Scale > 0 ? screen.Scale : 1.0;
-            var widthDip = _window.Width;
-            if (double.IsNaN(widthDip) || widthDip <= 0) widthDip = 640;
+            // 宽度按屏算（2026-12-15）：占屏比例恒定，观感跨分辨率/跨 DPI 一致；BoundsWidth 配置退休
+            var widthDip = ScreenLayout.SummonWidthDip(screen.Work.Width / scale);
             var widthPx = (int)Math.Round(widthDip * scale);
 
-            // 默认位：目标屏内水平居中 + 垂直上 1/3
-            var centerLeft = screen.Work.Left + (screen.Work.Width - widthPx) / 2.0;
-            var defaultTop = screen.Work.Top + screen.Work.Height / 3.0;
-
-            double left, top;
-            string source;
-            double offsetX, offsetY;
-            if (_config.TryGetSummonOffset(screen.Key, out offsetX, out offsetY))
-            {
-                left = screen.Work.Left + offsetX * scale;
-                top = screen.Work.Top + offsetY * scale;
-                // 记忆是「这块屏 + 这个分辨率」下的（键含整屏物理尺寸），理论上必然装得下；
-                // 但显示器排列/任务栏变化会让它越界。越界就退回默认居中位，而不是让它骑在屏幕边缘
-                // ——那正是「右侧留白小于左侧」这个观感的来源。
-                if (left < screen.Work.Left || left + widthPx > screen.Work.Right + 1)
-                {
-                    left = centerLeft; top = defaultTop; source = "memory-oob->default";
-                }
-                else source = "memory";
-            }
-            else
-            {
-                // 无该屏记忆（首次运行 / 换屏 / 旧语义作废）→ 默认位。历史 windowBounds 是 DIP 口径，
-                // 不能当物理像素沿用（scale≠1 时偏到左上），位置记忆从首次收起重新建立。
-                left = centerLeft;
-                top = defaultTop;
-                source = "default";
-            }
+            // 默认位：目标屏内水平居中 + 垂直上 1/3。位置记忆已取消（2026-12-15）——
+            // 记忆偏移 × 新 Scale 会「错但没出界」，越界阈值抓不住，干脆每次呼出现算。
+            var left = screen.Work.Left + (screen.Work.Width - widthPx) / 2.0;
+            var top = screen.Work.Top + screen.Work.Height / 3.0;
 
             var clamped = ScreenLayout.ClampIntoWork(screen.Work, left, top, widthPx, 80 * scale, 120 * scale);
             result.Left = clamped.Item1;
             result.Top = clamped.Item2;
             result.Width = widthPx;
+            result.WidthDip = widthDip;
             result.Valid = true;
-            Logger.Info("summon place [" + source + "] key=" + screen.Key
+            Logger.Info("summon place [computed] key=" + screen.Key
                 + " work=" + (int)screen.Work.Left + "," + (int)screen.Work.Top
                 + " " + (int)screen.Work.Width + "x" + (int)screen.Work.Height
                 + " scale=" + scale.ToString("0.##")
@@ -1973,21 +1936,14 @@ namespace PyTools
             return result;
         }
 
-        /// <summary>取不到显示器信息时的兜底：旧虚拟桌面 DIP 口径（单屏场景等价）。</summary>
+        /// <summary>取不到显示器信息时的兜底：虚拟桌面 DIP 口径（单屏场景等价）。
+        /// 2026-12-15 取消位置记忆：不再读 windowBounds（键已退休），一律默认位。</summary>
         private void EnsureOnScreenLegacy()
         {
-            var left = _config.BoundsX;
-            var top = _config.BoundsY;
             var virtualLeft = SystemParameters.VirtualScreenLeft;
             var virtualTop = SystemParameters.VirtualScreenTop;
-            var virtualRight = virtualLeft + SystemParameters.VirtualScreenWidth;
-            var virtualBottom = virtualTop + SystemParameters.VirtualScreenHeight;
-            if (double.IsNaN(left) || left < virtualLeft - 8 || left > virtualRight - 80)
-                left = (SystemParameters.WorkArea.Width - _window.Width) / 2 + virtualLeft;
-            if (double.IsNaN(top) || top < virtualTop - 8 || top > virtualBottom - 80)
-                top = SystemParameters.WorkArea.Height / 3 + virtualTop;
-            _window.Left = left;
-            _window.Top = top;
+            _window.Left = (SystemParameters.WorkArea.Width - _window.Width) / 2 + virtualLeft;
+            _window.Top = SystemParameters.WorkArea.Height / 3 + virtualTop;
         }
 
         // 最近一次呼出落位的期望物理矩形（只有 x/y/width；高度交给 SizeToContent 自管）。
@@ -2043,41 +1999,9 @@ namespace PyTools
                 NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
         }
 
-        /// <summary>
-        /// 位置记忆落盘：偏移按「相对所在屏工作区原点」的 DIP 记（还原时乘目标屏 Scale），
-        /// 同时沿用 v1 的 windowBounds 绝对坐标键。读取窗口物理矩形换算，不用 WPF 的 Left/Top。
-        /// </summary>
-        private void SavePosition()
-        {
-            var hwnd = _window != null ? new WindowInteropHelper(_window).Handle : IntPtr.Zero;
-            var screen = ScreenLayout.ScreenForWindow(hwnd);
-            Rect physical;
-            if (!ScreenLayout.TryGetWindowRect(hwnd, out physical) || physical.Width <= 0)
-            {
-                _config.SaveBounds(_window.Left, _window.Top, _window.ActualWidth, _window.ActualHeight);
-                return;
-            }
-            var scale = screen.Available && screen.Scale > 0 ? screen.Scale : 1.0;
-            SavePositionFromDip(new Rect(physical.Left / scale, physical.Top / scale,
-                physical.Width / scale, physical.Height / scale), screen);
-        }
-
-        /// <summary>工具尺寸模式下的落盘：窗口当前是放大态，必须用还原点（DIP）。</summary>
-        private void SaveRestorePosition()
-        {
-            var hwnd = _window != null ? new WindowInteropHelper(_window).Handle : IntPtr.Zero;
-            SavePositionFromDip(_toolRestoreBounds, ScreenLayout.ScreenForWindow(hwnd));
-        }
-
-        private void SavePositionFromDip(Rect dipBounds, ScreenInfo screen)
-        {
-            var dipWork = ScreenLayout.WorkAreaDip(screen);
-            if (!dipWork.IsEmpty)
-                _config.SaveSummonOffset(screen.Key, dipBounds.Left - dipWork.Left, dipBounds.Top - dipWork.Top);
-            _config.SaveBounds(dipBounds.Left, dipBounds.Top, dipBounds.Width, dipBounds.Height);
-        }
-
         // ---- 剪贴板历史（M3，C1-C4 + S9）----
+        // 2026-12-15 取消位置记忆：SavePosition / SaveRestorePosition / SavePositionFromDip 已删除。
+        // 呼出几何每次按当前屏计算（EnsureOnScreen），收起与退出不再落盘任何位置。
 
         /// <summary>列表里选中一条：先收起（含焦点恢复），再由 CompleteHide 触发写回。</summary>
         private void OnClipboardSelectRequested(ClipRecord record)
@@ -2824,7 +2748,7 @@ namespace PyTools
         private SettingsWindow EnsureSettingsWindow(string page)
         {
             if (_settingsWindow != null) return _settingsWindow;
-            var w = new SettingsWindow(_config, _index, ApplyHotkey, ApplyClipboardHotkey, ResetSummonPosition, page);
+            var w = new SettingsWindow(_config, _index, ApplyHotkey, ApplyClipboardHotkey, page);
             w.Closed += (sender, eventArgs) =>
             {
                 _settingsWindow = null;
@@ -2888,19 +2812,6 @@ namespace PyTools
             return null;
         }
 
-        /// <summary>恢复默认呼出位置（设置窗口调用）：清除位置记忆；呼出中则立即归位。
-        /// null = 成功，否则错误文案。</summary>
-        private string ResetSummonPosition()
-        {
-            try
-            {
-                _config.ResetBounds();
-                if (_window != null && _window.IsVisible && !_hiding) EnsureOnScreen();
-                return null;
-            }
-            catch (Exception ex) { return "恢复失败：" + ex.Message; }
-        }
-
         // ---- 退出 ----
 
         private void ExitApplication()
@@ -2918,11 +2829,8 @@ namespace PyTools
                 if (_folderSearchWindow != null) _folderSearchWindow.Close();
                 if (_diffWindow != null) _diffWindow.Close(); // 常驻工具窗口随托盘退出一并关闭
                 if (_ocrWindow != null) _ocrWindow.Close();
-                if (_window != null && _window.IsVisible)
-                {
-                    if (_toolSizeMode) SnapRestoreBounds(); // 工具尺寸模式：退出前还原，位置记忆不被污染
-                    SavePosition();
-                }
+                if (_window != null && _window.IsVisible && _toolSizeMode)
+                    SnapRestoreBounds(); // 工具尺寸模式：退出前还原（2026-12-15 起位置不再落盘，还原只为关窗前状态干净）
                 if (_tray != null) _tray.Dispose();
                 if (_single != null) _single.Dispose();
                 Logger.Info("exit");

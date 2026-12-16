@@ -111,6 +111,22 @@ namespace PyTools.Core
         }
 
         /// <summary>
+        /// 呼出窗宽度（DIP）：工作区 DIP 宽 × 0.40，保护带 [480, 900]（2026-12-15 定案）。
+        /// 目标是「占屏比例恒定」——不同物理分辨率/DPI 组合下观感相似；
+        /// 固定 640 DIP 只保证 DIP 观感一致，不同分辨率下占屏比例差一大截。
+        /// 触限时占比略偏 40% 是刻意让位可读性（窄屏不挤爆、宽屏不铺满）。
+        /// 无有效工作区（NaN/≤0）时回退 640（沿用旧默认口径）。纯函数、单位无关，selftest 直接覆盖。
+        /// </summary>
+        public static double SummonWidthDip(double workDipWidth)
+        {
+            if (double.IsNaN(workDipWidth) || workDipWidth <= 0) return 640;
+            var w = workDipWidth * 0.40;
+            if (w < 480) w = 480;
+            if (w > 900) w = 900;
+            return w;
+        }
+
+        /// <summary>
         /// 把左上角 (left, top) 钳进工作区：至少保留 minVisibleX/minVisibleY 可见像素（窗口大部分可见），
         /// 上/左边界允许贴边（不允许整窗出屏）。width <= 0 或 work 为空时原样返回。单位与 work 一致。
         /// </summary>

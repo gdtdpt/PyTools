@@ -59,7 +59,7 @@ namespace PyTools.Core
                     File.WriteAllText(path, "{\"hotkey\":\"Alt+Q\",\"v1onlyKey\":123,\"nested\":{\"a\":1}}");
                     var cfg = AppConfig.Load(path);
                     if (cfg.Hotkey != "Alt+Q") return "hotkey 未读入";
-                    cfg.SaveBounds(1, 2, 3, 4);
+                    cfg.Save();
                     var after = File.ReadAllText(path);
                     if (!after.Contains("v1onlyKey")) return "未知键丢失";
                     if (!after.Contains("nested")) return "嵌套未知键丢失";
@@ -126,69 +126,43 @@ namespace PyTools.Core
                 return null;
             }));
 
-            results.Add(Test("多屏定位：每屏记忆键 = 设备名@整屏物理尺寸", () =>
+            results.Add(Test("多屏定位：屏身份键 = 设备名@整屏物理尺寸（日志诊断用）", () =>
             {
                 var a = new ScreenInfo { Available = true, Device = @"\\.\DISPLAY1", Bounds = new Rect(0, 0, 2736, 1800) };
                 var b = new ScreenInfo { Available = true, Device = @"\\.\DISPLAY1", Bounds = new Rect(0, 0, 1920, 1080) };
                 var c = new ScreenInfo { Available = true, Device = @"\\.\DISPLAY2", Bounds = new Rect(0, 0, 2736, 1800) };
-                if (a.Key == b.Key) return "同设备不同分辨率应产生不同键（改分辨率要回默认位）";
-                if (a.Key == c.Key) return "同尺寸不同设备应产生不同键（两屏记忆不得互相污染）";
+                if (a.Key == b.Key) return "同设备不同分辨率应产生不同键";
+                if (a.Key == c.Key) return "同尺寸不同设备应产生不同键";
                 if (a.Key != @"\\.\DISPLAY1@2736x1800") return "键格式不符: " + a.Key;
                 if (new ScreenInfo().Key != "mon@0x0") return "退化键不符: " + new ScreenInfo().Key;
                 return null;
             }));
 
-            results.Add(Test("多屏定位：呼出偏移按屏独立记忆（互不覆盖 / 可整体清除）", () =>
+            results.Add(Test("呼出宽度：SummonWidthDip 占屏比例 + 保护带（2026-12-15）", () =>
             {
-                var path = Path.Combine(Path.GetTempPath(), "pytools-selftest-" + Guid.NewGuid().ToString("N") + ".json");
-                try
-                {
-                    // 旧配置（无偏移键）→ 无记忆
-                    File.WriteAllText(path, "{\"v2.pageStep\":5}");
-                    var cfg = AppConfig.Load(path);
-                    double ox, oy;
-                    if (cfg.TryGetSummonOffset(@"\\.\DISPLAY1@2736x1800", out ox, out oy)) return "旧配置不应有记忆";
-                    cfg.SaveBounds(1, 2, 640, 420); // 无记忆期间落盘不得凭空写偏移键
-                    if (File.ReadAllText(path).Contains("summonOffset")) return "无记忆时被写入了偏移键";
-                    // 两块屏各存一份 → 互不覆盖，回读一致
-                    cfg.SaveSummonOffset(@"\\.\DISPLAY1@2736x1800", 364, 300);
-                    cfg.SaveSummonOffset(@"\\.\DISPLAY2@1280x1024", 320, 300);
-                    var reloaded = AppConfig.Load(path);
-                    if (!reloaded.TryGetSummonOffset(@"\\.\DISPLAY1@2736x1800", out ox, out oy) || ox != 364 || oy != 300)
-                        return "屏1 记忆回读不符: " + ox + "," + oy;
-                    if (!reloaded.TryGetSummonOffset(@"\\.\DISPLAY2@1280x1024", out ox, out oy) || ox != 320 || oy != 300)
-                        return "屏2 记忆回读不符: " + ox + "," + oy;
-                    if (reloaded.SummonOffsetCount != 2) return "记忆条数错: " + reloaded.SummonOffsetCount;
-                    var json = File.ReadAllText(path);
-                    if (!json.Contains("v2.summonOffsets")) return "偏移键未落盘";
-                    if (!json.Contains("\"v2.summonOffsetVer\":3")) return "偏移版本键未落盘";
-                    // 恢复默认位置 → 全部清除
-                    reloaded.ResetBounds();
-                    var cleared = AppConfig.Load(path);
-                    if (cleared.SummonOffsetCount != 0) return "ResetBounds 未清偏移";
-                    return null;
-                }
-                finally { try { File.Delete(path); } catch { } }
+                // clamp(工作区DIP宽 × 0.40, 480, 900)
+                if (Math.Abs(ScreenLayout.SummonWidthDip(1366) - 546.4) > 0.001) return "1366 工作区应为 546.4: " + ScreenLayout.SummonWidthDip(1366);
+                if (Math.Abs(ScreenLayout.SummonWidthDip(1368) - 547.2) > 0.001) return "2880@200% 折 DIP 应为 547.2: " + ScreenLayout.SummonWidthDip(1368);
+                if (ScreenLayout.SummonWidthDip(2560) != 900) return "超宽工作区应钳上限 900: " + ScreenLayout.SummonWidthDip(2560);
+                if (ScreenLayout.SummonWidthDip(1024) != 480) return "窄屏应钳下限 480: " + ScreenLayout.SummonWidthDip(1024);
+                if (ScreenLayout.SummonWidthDip(double.NaN) != 640) return "NaN 应回退 640";
+                if (ScreenLayout.SummonWidthDip(0) != 640) return "零宽应回退 640";
+                if (ScreenLayout.SummonWidthDip(-5) != 640) return "负宽应回退 640";
+                return null;
             }));
 
-            results.Add(Test("多屏定位：旧版全局单一偏移（ver≤2 / 无版本键）作废并清理", () =>
+            results.Add(Test("位置记忆退休：旧键 Load 即作废、写回物理清理（2026-12-15）", () =>
             {
                 var path = Path.Combine(Path.GetTempPath(), "pytools-selftest-" + Guid.NewGuid().ToString("N") + ".json");
                 try
                 {
-                    // ver=2 的全局偏移（rc8 语义）：跨屏必然错位，必须作废
-                    File.WriteAllText(path, "{\"v2.summonOffsetVer\":2,\"v2.summonOffsetX\":364,\"v2.summonOffsetY\":300,\"windowBounds\":{\"x\":364,\"y\":300,\"width\":640,\"height\":420}}");
+                    // 旧配置带全套位置记忆键（每屏偏移 ver=3 + 旧扁平键 + windowBounds）
+                    File.WriteAllText(path, "{\"windowBounds\":{\"x\":364,\"y\":300,\"width\":640,\"height\":420},\"v2.summonOffsets\":{\"mon@1920x1080\":{\"x\":364,\"y\":300}},\"v2.summonOffsetVer\":3,\"v2.summonOffsetX\":10,\"v2.summonOffsetY\":10}");
                     var cfg = AppConfig.Load(path);
-                    double ox, oy;
-                    if (cfg.TryGetSummonOffset(@"\\.\DISPLAY1@2736x1800", out ox, out oy)) return "ver=2 的全局偏移未被作废";
-                    if (cfg.SummonOffsetCount != 0) return "ver=2 的偏移仍留在记忆里";
-                    // 无版本键（rc5 时代）同理
-                    File.WriteAllText(path, "{\"v2.summonOffsetX\":10,\"v2.summonOffsetY\":10}");
-                    var cfg2 = AppConfig.Load(path);
-                    if (cfg2.SummonOffsetCount != 0) return "无版本键的旧偏移未被作废";
-                    // 写回时必须顺手清掉旧扁平键，不留语义已废的坐标
-                    cfg2.SaveSummonOffset(@"\\.\DISPLAY1@1920x1080", 100, 100);
-                    if (File.ReadAllText(path).Contains("v2.summonOffsetX")) return "旧扁平键未清除";
+                    cfg.Save(); // 任一写回都应把退休键物理清掉
+                    var json = File.ReadAllText(path);
+                    if (json.Contains("summonOffset")) return "偏移键未清理";
+                    if (json.Contains("windowBounds")) return "windowBounds 未清理";
                     return null;
                 }
                 finally { try { File.Delete(path); } catch { } }
